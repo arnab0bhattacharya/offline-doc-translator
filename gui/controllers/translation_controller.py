@@ -224,7 +224,7 @@ class TranslationController:
             else "Review logs: None (clean translation)"
         )
 
-        formatted_text = f"📊 Batch Summary\n{files_line}\n{chunks_line}\nTotal time: {formatted_time}\n{rev_line}"
+        formatted_text = f"≡ Batch Summary\n{files_line}\n{chunks_line}\nTotal time: {formatted_time}\n{rev_line}"
 
         return {
             "total_files": len(valid_jobs),

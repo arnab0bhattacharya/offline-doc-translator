@@ -130,6 +130,13 @@ class _SystemSSLAdapter(HTTPAdapter):
             ctx.load_default_certs()
         except Exception:
             pass
+        try:
+            if not ctx.get_ca_certs():
+                import certifi
+
+                ctx.load_verify_locations(cafile=certifi.where())
+        except Exception:
+            pass
         return ctx
 
     def init_poolmanager(self, *args: Any, **kwargs: Any) -> None:

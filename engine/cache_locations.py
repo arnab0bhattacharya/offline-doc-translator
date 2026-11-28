@@ -26,7 +26,7 @@ def get_cache_root_dir() -> str:
     Priority:
       1. TRANSLATION_CACHE_DIR environment variable (for testing and custom deployments)
       2. %LOCALAPPDATA%/OfflineDocumentTranslator/cache (standard Windows per-user location)
-      3. ~/.cache/OfflineDocumentTranslator/cache (fallback on non-Windows/POSIX)
+      3. $XDG_CACHE_HOME/OfflineDocumentTranslator/cache or ~/.cache/OfflineDocumentTranslator/cache (POSIX)
     """
     env_dir = os.environ.get("TRANSLATION_CACHE_DIR")
     if env_dir:
@@ -34,11 +34,26 @@ def get_cache_root_dir() -> str:
     elif sys.platform == "win32" and os.environ.get("LOCALAPPDATA"):
         cache_dir = os.path.join(os.environ["LOCALAPPDATA"], APP_FOLDER_NAME, CACHE_SUBDIR)
     else:
-        user_home = os.path.expanduser("~")
-        cache_dir = os.path.join(user_home, ".cache", APP_FOLDER_NAME, CACHE_SUBDIR)
+        xdg_cache = os.environ.get("XDG_CACHE_HOME")
+        base_cache = os.path.abspath(xdg_cache) if xdg_cache else os.path.join(os.path.expanduser("~"), ".cache")
+        cache_dir = os.path.join(base_cache, APP_FOLDER_NAME, CACHE_SUBDIR)
 
     os.makedirs(cache_dir, exist_ok=True)
+    if os.name == "posix":
+        try:
+            os.chmod(cache_dir, 0o700)
+        except OSError:
+            pass
     return cache_dir
+
+
+def get_quick_cache_path(
+    mode: TranslationMode | str = TranslationMode.MACHINE_TRANSLATION,
+    cache_policy: CachePolicy = CachePolicy.ENCRYPTED_PERSISTENT,
+) -> str:
+    """Returns a centralized cache path for Quick Translate sessions."""
+    anchor_path = os.path.join(get_cache_root_dir(), "__quick_translate__", "quick.txt")
+    return get_job_cache_path(output_path=anchor_path, mode=mode, cache_policy=cache_policy)
 
 
 def get_job_cache_path(

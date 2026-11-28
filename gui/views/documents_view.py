@@ -5,7 +5,6 @@ Main workspace view for multi-document batch translation, staging, and queue mon
 """
 
 import os
-import subprocess
 import sys
 import time
 from collections.abc import Callable
@@ -17,21 +16,22 @@ import customtkinter as ctk
 from engine.cache import CachePolicy
 from engine.core import TranslationMode
 from engine.ollama_manager import get_ollama_manager
+from engine.platform_utils import open_file_in_os, open_folder_in_os
 from engine.preflight import check_ollama_status
 from engine.queue_manager import JobStatus, TranslationJob, format_eta
 from gui.controllers.translation_controller import TranslationController
-from gui.dnd_helper import WindowsDropHook, is_point_in_widget
+from gui.dnd_helper import WindowsDropHook, is_point_in_widget, parse_tkdnd_drop_data, register_tkdnd_drop
 from gui.theme import (
+    GLOSSARY_DIR,
     LANGUAGE_PAIRS,
+    LAST_GLOSSARY_PATH,
     PINNED_OLLAMA_MODEL,
     THEME,
+    get_mono_font_family,
     parse_glossary_text,
 )
 from gui.widgets.job_row import JobRow
 from gui.widgets.staged_file_list import StagedFileList
-
-GLOSSARY_DIR = os.path.expanduser("~/.offline-translator")
-LAST_GLOSSARY_PATH = os.path.join(GLOSSARY_DIR, "last_glossary.txt")
 
 
 class DocumentsView(ctk.CTkFrame):
@@ -115,27 +115,27 @@ class DocumentsView(ctk.CTkFrame):
         card_sel.pack(fill="x", pady=(0, 14))
 
         # Drop/Upload Target Area
-        upload_area = ctk.CTkFrame(card_sel, fg_color=THEME["staging_bg"], corner_radius=10)
-        upload_area.pack(fill="x", padx=16, pady=16)
+        self.upload_area = ctk.CTkFrame(card_sel, fg_color=THEME["staging_bg"], corner_radius=10)
+        self.upload_area.pack(fill="x", padx=16, pady=16)
 
-        ctk.CTkLabel(upload_area, text="📂", font=ctk.CTkFont(size=28)).pack(pady=(16, 6))
+        ctk.CTkLabel(self.upload_area, text="⊕", font=ctk.CTkFont(size=28)).pack(pady=(16, 6))
 
         ctk.CTkLabel(
-            upload_area,
+            self.upload_area,
             text="Add Documents to Translate",
             font=ctk.CTkFont(size=14, weight="bold"),
             text_color=THEME["text_primary"],
         ).pack()
 
         ctk.CTkLabel(
-            upload_area,
+            self.upload_area,
             text="Choose multiple individual files or scan an entire folder",
             font=ctk.CTkFont(size=11),
             text_color=THEME["text_secondary"],
         ).pack(pady=(2, 10))
 
         # Target button row
-        target_btn_row = ctk.CTkFrame(upload_area, fg_color="transparent")
+        target_btn_row = ctk.CTkFrame(self.upload_area, fg_color="transparent")
         target_btn_row.pack(pady=(0, 14))
 
         ctk.CTkButton(
@@ -221,7 +221,7 @@ class DocumentsView(ctk.CTkFrame):
         self.mode_var = ctk.StringVar(value=TranslationMode.MACHINE_TRANSLATION.value)
         self.mode_seg = ctk.CTkSegmentedButton(
             engine_box,
-            values=["⚡ Machine Translation", "🧠 AI Translation"],
+            values=["⚡ Machine Translation", "★ AI Translation"],
             command=self._on_mode_seg_changed,
             font=ctk.CTkFont(size=12, weight="bold"),
         )
@@ -298,7 +298,7 @@ class DocumentsView(ctk.CTkFrame):
 
         self.glossary_save_btn = ctk.CTkButton(
             glossary_toggle_frame,
-            text="💾 Save",
+            text="⬇ Save",
             width=80,
             height=30,
             font=ctk.CTkFont(size=11),
@@ -311,7 +311,7 @@ class DocumentsView(ctk.CTkFrame):
 
         self.glossary_load_btn = ctk.CTkButton(
             glossary_toggle_frame,
-            text="📥 Load",
+            text="⊕ Load",
             width=80,
             height=30,
             font=ctk.CTkFont(size=11),
@@ -326,7 +326,7 @@ class DocumentsView(ctk.CTkFrame):
         self.glossary_text = ctk.CTkTextbox(
             self.glossary_drawer,
             height=100,
-            font=ctk.CTkFont(family="Consolas", size=11),
+            font=ctk.CTkFont(family=get_mono_font_family(), size=11),
             fg_color=THEME["staging_bg"],
         )
         self.glossary_text.pack(fill="x", pady=(6, 0))
@@ -426,7 +426,7 @@ class DocumentsView(ctk.CTkFrame):
 
         self.open_file_btn = ctk.CTkButton(
             bottom_box,
-            text="📄  Open Output File",
+            text="▤  Open Output File",
             width=140,
             height=32,
             state="disabled",
@@ -439,7 +439,7 @@ class DocumentsView(ctk.CTkFrame):
 
         self.open_dir_btn = ctk.CTkButton(
             bottom_box,
-            text="📁  Open Folder",
+            text="▣  Open Folder",
             width=120,
             height=32,
             state="disabled",
@@ -475,7 +475,7 @@ class DocumentsView(ctk.CTkFrame):
         self.log_text = ctk.CTkTextbox(
             self.log_drawer,
             height=130,
-            font=ctk.CTkFont(family="Consolas", size=10),
+            font=ctk.CTkFont(family=get_mono_font_family(), size=10),
             fg_color=THEME["log_bg"],
             text_color=THEME["log_fg"],
             state="disabled",
@@ -516,7 +516,7 @@ class DocumentsView(ctk.CTkFrame):
             for s in staged_specs:
                 mode_str = s.get("mode", "")
                 is_mt = "machine" in mode_str.lower() or "nmt" in mode_str.lower() or "madlad" in mode_str.lower()
-                eng_str = "⚡ MT" if is_mt else "🤖 AI"
+                eng_str = "⚡ MT" if is_mt else "★ AI"
                 dir_str = "JA→EN" if s.get("direction") == "ja2en" else "EN→JA"
                 breakdown[f"{eng_str} ({dir_str})"] += 1
 
@@ -673,16 +673,14 @@ class DocumentsView(ctk.CTkFrame):
             messagebox.showerror("Glossary Save Error", f"Failed to save glossary:\n{e}")
 
     def _setup_dnd(self):
-        """Initializes drag-and-drop support on Windows and via Tkinter extensions."""
-        for w in (self.glossary_drawer, self.glossary_text):
-            if hasattr(w, "drop_target_register"):
-                try:
-                    w.drop_target_register("DND_Files")
-                    w.dnd_bind("<<Drop>>", self._on_tkdnd_drop)
-                except Exception:
-                    pass
+        """Initializes cross-platform drag-and-drop support (TkDnD + Windows WM_DROPFILES fallback)."""
+        tkdnd_registered = False
+        targets = (self, self.upload_area, self.staged_list, self.glossary_drawer, self.glossary_text)
+        for w in targets:
+            if register_tkdnd_drop(w, self._on_window_drop):
+                tkdnd_registered = True
 
-        if sys.platform == "win32":
+        if sys.platform == "win32" and not tkdnd_registered:
             try:
                 self._drop_hook = WindowsDropHook(self, self._on_window_drop)
                 self.after(200, self._drop_hook.hook)
@@ -742,9 +740,11 @@ class DocumentsView(ctk.CTkFrame):
 
     def _on_tkdnd_drop(self, event):
         try:
-            files = self.tk.splitlist(event.data)
+            files = parse_tkdnd_drop_data(self, getattr(event, "data", ""))
             if files:
-                self._load_glossary_file(files[0])
+                sx = int(getattr(event, "x_root", 0) or 0)
+                sy = int(getattr(event, "y_root", 0) or 0)
+                self._on_window_drop(files, sx, sy)
         except Exception:
             pass
 
@@ -907,9 +907,9 @@ class DocumentsView(ctk.CTkFrame):
                     if len(msg) > 20:
                         msg = msg[:18] + "..."
                     if eta_str:
-                        status_text = f"🔄 {job.progress:.0f}% ({eta_str}) {msg}".strip()
+                        status_text = f"↻ {job.progress:.0f}% ({eta_str}) {msg}".strip()
                     else:
-                        status_text = f"🔄 {job.progress:.0f}% {msg}".strip()
+                        status_text = f"↻ {job.progress:.0f}% {msg}".strip()
                     st_lbl.configure(text=status_text, text_color=THEME["primary"], cursor="")
                 elif job.status == JobStatus.COMPLETED:
                     elapsed = ""
@@ -989,17 +989,17 @@ class DocumentsView(ctk.CTkFrame):
         num_out = len(self._completed_outputs)
         if num_out == 0:
             if self._last_output_path and os.path.exists(self._last_output_path):
-                self.open_file_btn.configure(text="📄  Open Output File", state="normal")
-                self.open_dir_btn.configure(text="📁  Open Folder", state="normal")
+                self.open_file_btn.configure(text="▤  Open Output File", state="normal")
+                self.open_dir_btn.configure(text="▣  Open Folder", state="normal")
             else:
-                self.open_file_btn.configure(text="📄  Open Output File", state="disabled")
-                self.open_dir_btn.configure(text="📁  Open Folder", state="disabled")
+                self.open_file_btn.configure(text="▤  Open Output File", state="disabled")
+                self.open_dir_btn.configure(text="▣  Open Folder", state="disabled")
         elif num_out == 1:
-            self.open_file_btn.configure(text="📄  Open Output File", state="normal")
-            self.open_dir_btn.configure(text="📁  Open Folder", state="normal")
+            self.open_file_btn.configure(text="▤  Open Output File", state="normal")
+            self.open_dir_btn.configure(text="▣  Open Folder", state="normal")
         else:
-            self.open_file_btn.configure(text=f"📄  Open All Outputs ({num_out})", state="normal")
-            self.open_dir_btn.configure(text="📁  Open Output Folders", state="normal")
+            self.open_file_btn.configure(text=f"▤  Open All Outputs ({num_out})", state="normal")
+            self.open_dir_btn.configure(text="▣  Open Output Folders", state="normal")
 
         if hasattr(self, "review_btn") and self.review_btn is not None:
             num_rev = len(self._completed_review_logs)
@@ -1097,7 +1097,7 @@ class DocumentsView(ctk.CTkFrame):
 
         self.summary_open_folder_btn = ctk.CTkButton(
             btn_bar,
-            text="📁  Open Output Folder",
+            text="▣  Open Output Folder",
             font=ctk.CTkFont(size=12, weight="bold"),
             height=32,
             fg_color=THEME["btn_secondary"],
@@ -1109,7 +1109,7 @@ class DocumentsView(ctk.CTkFrame):
 
         self.summary_copy_btn = ctk.CTkButton(
             btn_bar,
-            text="📋  Copy Summary",
+            text="❐  Copy Summary",
             font=ctk.CTkFont(size=12),
             height=32,
             fg_color=THEME["btn_secondary"],
@@ -1192,10 +1192,7 @@ class DocumentsView(ctk.CTkFrame):
             return
 
         try:
-            if sys.platform == "win32":
-                subprocess.Popen(["explorer", target_dir])
-            else:
-                subprocess.Popen(["xdg-open", target_dir])
+            open_folder_in_os(target_dir, select_file=False)
         except Exception as e:
             messagebox.showerror("Cannot Open Folder", f"Could not open {target_dir}:\n{e}")
 
@@ -1215,7 +1212,7 @@ class DocumentsView(ctk.CTkFrame):
             pass
 
         self.summary_copy_btn.configure(text="✅  Copied!")
-        self.after(2000, lambda: self.summary_copy_btn.configure(text="📋  Copy Summary"))
+        self.after(2000, lambda: self.summary_copy_btn.configure(text="❐  Copy Summary"))
 
     def clear_completed_jobs(self):
         self.controller.clear_completed()
@@ -1260,10 +1257,7 @@ class DocumentsView(ctk.CTkFrame):
 
         for p in targets:
             try:
-                if sys.platform == "win32":
-                    os.startfile(p)
-                else:
-                    subprocess.Popen(["xdg-open", p])
+                open_file_in_os(p)
             except Exception as e:
                 messagebox.showerror("Cannot Open File", f"Could not open {p}:\n{e}")
 
@@ -1277,10 +1271,7 @@ class DocumentsView(ctk.CTkFrame):
 
         for d in valid_dirs:
             try:
-                if sys.platform == "win32":
-                    subprocess.Popen(["explorer", d])
-                else:
-                    subprocess.Popen(["xdg-open", d])
+                open_folder_in_os(d, select_file=False)
             except Exception as e:
                 messagebox.showerror("Cannot Open Folder", f"Could not open {d}:\n{e}")
 
@@ -1294,10 +1285,7 @@ class DocumentsView(ctk.CTkFrame):
 
         for p in targets:
             try:
-                if sys.platform == "win32":
-                    os.startfile(p)
-                else:
-                    subprocess.Popen(["xdg-open", p])
+                open_file_in_os(p)
             except Exception as e:
                 messagebox.showerror("Cannot Open Review Log", f"Could not open {p}:\n{e}")
 

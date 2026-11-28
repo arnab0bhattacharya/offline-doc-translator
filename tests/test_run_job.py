@@ -128,8 +128,11 @@ class TestRunJob(unittest.TestCase):
 
     @patch("engine.run_job.get_handler")
     @patch("engine.run_job.TranslationEngine")
+    @patch("engine.run_job.run_mt_preflight")
     @patch("engine.run_job.run_preflight")
-    def test_execute_translation_cleans_old_review_log(self, mock_preflight, mock_engine_cls, mock_get_handler):
+    def test_execute_translation_cleans_old_review_log(
+        self, mock_preflight, mock_nmt_preflight, mock_engine_cls, mock_get_handler
+    ):
         mock_handler = MagicMock()
         mock_handler.translate.return_value = {"total": 0, "translated": 0, "reverted": 0, "skipped": 0}
         mock_get_handler.return_value = mock_handler

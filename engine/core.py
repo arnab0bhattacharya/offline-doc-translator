@@ -972,7 +972,7 @@ class TranslationEngine:
             self.check_and_clear_memory(log_cb)
 
         if log_cb:
-            path_label = "🤖 Pure LLM"
+            path_label = "★ Pure LLM"
             log_cb(f'  [{path_label}] {location_id}: "{preview_src}"...')
 
         if self.allow_llm is False:

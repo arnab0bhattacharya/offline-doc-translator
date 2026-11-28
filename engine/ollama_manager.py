@@ -23,14 +23,15 @@ from .preflight import check_model_installed, check_ollama_status
 def find_ollama_binary() -> str | None:
     """
     Locates the Ollama executable on the system.
-    Searches system PATH first, then well-known installation directories on Windows.
+    Searches system PATH first, then well-known installation directories across Windows, Linux, and macOS.
     """
     # 1. Search PATH
     path_bin = shutil.which("ollama")
     if path_bin:
         return os.path.abspath(path_bin)
 
-    # 2. Search Windows standard install locations
+    # 2. Search OS-specific standard install locations
+    candidates: list[str] = []
     if sys.platform == "win32":
         local_app_data = os.environ.get("LOCALAPPDATA", "")
         program_files = os.environ.get("PROGRAMFILES", "")
@@ -42,10 +43,24 @@ def find_ollama_binary() -> str | None:
             os.path.join(program_files, "Ollama", "ollama.exe"),
             os.path.join(program_files_x86, "Ollama", "ollama.exe"),
         ]
+    elif sys.platform == "darwin":
+        candidates = [
+            "/Applications/Ollama.app/Contents/Resources/ollama",
+            "/opt/homebrew/bin/ollama",
+            "/usr/local/bin/ollama",
+        ]
+    else:
+        candidates = [
+            "/usr/local/bin/ollama",
+            "/usr/bin/ollama",
+            os.path.expanduser("~/.local/bin/ollama"),
+            "/opt/ollama/ollama",
+            "/snap/bin/ollama",
+        ]
 
-        for cand in candidates:
-            if cand and os.path.isfile(cand):
-                return os.path.abspath(cand)
+    for cand in candidates:
+        if cand and os.path.isfile(cand):
+            return os.path.abspath(cand)
 
     return None
 
@@ -88,16 +103,19 @@ class OllamaManager:
                 if not binary:
                     return False, "Ollama executable not found. Please install Ollama from https://ollama.com."
 
-                creationflags = 0
+                popen_kwargs: dict[str, object] = {
+                    "stdout": subprocess.DEVNULL,
+                    "stderr": subprocess.DEVNULL,
+                }
                 if sys.platform == "win32":
-                    creationflags = subprocess.CREATE_NO_WINDOW
+                    popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+                elif os.name == "posix":
+                    popen_kwargs["start_new_session"] = True
 
                 try:
                     self._process = subprocess.Popen(
                         [binary, "serve"],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        creationflags=creationflags,
+                        **popen_kwargs,
                     )
                     self._spawned_by_app = True
                 except Exception as e:

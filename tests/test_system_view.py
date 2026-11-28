@@ -93,7 +93,7 @@ class TestSystemViewUnit(unittest.TestCase):
     @patch("os.path.exists", return_value=True)
     @patch("os.path.getsize", return_value=128)
     @patch("sys.platform", "win32")
-    @patch("os.startfile")
+    @patch("os.startfile", create=True)
     def test_open_review_log_gui_from_controller(self, mock_startfile, mock_getsize, mock_exists):
         self.controller.completed_review_logs = ["C:\\test\\file.docx.needs_review.log"]
         self.controller.last_review_log = "C:\\test\\file.docx.needs_review.log"
@@ -103,6 +103,21 @@ class TestSystemViewUnit(unittest.TestCase):
 
         SystemView._open_review_log_gui(view)
         mock_startfile.assert_called_with("C:\\test\\file.docx.needs_review.log")
+
+    @patch("os.path.exists", return_value=True)
+    @patch("os.path.getsize", return_value=128)
+    @patch("sys.platform", "linux")
+    @patch("subprocess.Popen")
+    def test_open_review_log_gui_linux_xdg_open(self, mock_popen, mock_getsize, mock_exists):
+        log_path = "/home/user/docs/file.docx.needs_review.log"
+        self.controller.completed_review_logs = [log_path]
+        self.controller.last_review_log = log_path
+
+        view = MagicMock(spec=SystemView)
+        view.controller = self.controller
+
+        SystemView._open_review_log_gui(view)
+        mock_popen.assert_called_with(["xdg-open", log_path])
 
 
 if __name__ == "__main__":

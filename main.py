@@ -166,6 +166,12 @@ def run_cli(
 
 
 def main():
+    # PyInstaller --windowed on Windows can set stdout/stderr to None (kept open for process lifetime)
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+
     parser = argparse.ArgumentParser(
         description="Offline Document Translator (PPTX, XLSX, DOCX, PDF) powered by Local NMT + Local LLMs."
     )

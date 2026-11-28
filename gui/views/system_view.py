@@ -4,13 +4,11 @@ gui/views/system_view.py
 System diagnostics and AI engine status view.
 Enterprise 2-engine architecture:
   - ⚡ Machine Translation: Google MADLAD-400 3B (CTranslate2 INT8, Apache 2.0)
-  - 🧠 AI Translation: Google Gemma 4 E2B IT QAT via Ollama (Apache 2.0)
+  - ★ AI Translation: Google Gemma 4 E2B IT QAT via Ollama (Apache 2.0)
 """
 
 import json
 import os
-import subprocess
-import sys
 import threading
 from collections.abc import Callable
 from tkinter import filedialog, messagebox
@@ -30,6 +28,7 @@ from engine.madlad_manager import (
     import_local_madlad_folder,
 )
 from engine.ollama_manager import get_ollama_manager
+from engine.platform_utils import open_file_in_os
 from engine.preflight import (
     check_disk_space,
     check_ollama_status,
@@ -37,10 +36,7 @@ from engine.preflight import (
     list_installed_models,
 )
 from engine.system_specs import get_hardware_specs
-from gui.theme import PINNED_OLLAMA_MODEL, THEME
-
-SETTINGS_DIR = os.path.expanduser("~/.offline-translator")
-SETTINGS_FILE = os.path.join(SETTINGS_DIR, "settings.json")
+from gui.theme import PINNED_OLLAMA_MODEL, SETTINGS_DIR, SETTINGS_FILE, THEME
 
 CACHE_POLICY_MAP = {
     "Encrypted (Default)": CachePolicy.ENCRYPTED_PERSISTENT,
@@ -178,7 +174,7 @@ class SystemView(ctk.CTkFrame):
 
         self.sys_madlad_import_btn = ctk.CTkButton(
             madlad_action_row,
-            text="📂  Import Local Folder...",
+            text="▣  Import Local Folder...",
             height=32,
             font=ctk.CTkFont(size=12),
             fg_color=THEME["btn_secondary"],
@@ -190,7 +186,7 @@ class SystemView(ctk.CTkFrame):
 
         self.sys_madlad_free_btn = ctk.CTkButton(
             madlad_action_row,
-            text="🧹  Free Model Memory",
+            text="✂  Free Model Memory",
             height=32,
             font=ctk.CTkFont(size=12),
             fg_color=THEME["btn_secondary"],
@@ -292,7 +288,7 @@ class SystemView(ctk.CTkFrame):
 
         self.sys_ollama_free_btn = ctk.CTkButton(
             self.ollama_action_row,
-            text="🧹  Free Model Memory",
+            text="✂  Free Model Memory",
             height=32,
             fg_color=THEME["btn_secondary"],
             hover_color=THEME["btn_sec_hover"],
@@ -419,7 +415,7 @@ class SystemView(ctk.CTkFrame):
 
         self.sys_clear_cache_btn = ctk.CTkButton(
             cache_action_row,
-            text="🗑   Clear Translation Cache",
+            text="✂   Clear Translation Cache",
             height=32,
             font=ctk.CTkFont(size=12, weight="bold"),
             fg_color=THEME["btn_secondary"],
@@ -506,7 +502,7 @@ class SystemView(ctk.CTkFrame):
                 title="Select Review Log",
                 filetypes=[
                     ("Review Logs", "*.needs_review.log"),
-                    ("Log / Text Files", "*.log;*.txt"),
+                    ("Log / Text Files", "*.log *.txt"),
                     ("All Files", "*.*"),
                 ],
             )
@@ -518,10 +514,7 @@ class SystemView(ctk.CTkFrame):
 
         for p in targets:
             try:
-                if sys.platform == "win32":
-                    os.startfile(p)
-                else:
-                    subprocess.Popen(["xdg-open", p])
+                open_file_in_os(p)
             except Exception as e:
                 messagebox.showerror("Cannot Open Review Log", f"Could not open {p}:\n{e}")
 
@@ -703,7 +696,7 @@ class SystemView(ctk.CTkFrame):
             success, msg = mgr.unload_models()
 
             def done():
-                self.sys_ollama_free_btn.configure(state="normal", text="🧹  Free Model Memory")
+                self.sys_ollama_free_btn.configure(state="normal", text="✂  Free Model Memory")
                 if success:
                     self.sys_ollama_msg.configure(text="✓ Memory cleared", text_color=THEME["success"])
                 else:

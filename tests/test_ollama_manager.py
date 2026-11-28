@@ -36,13 +36,39 @@ class TestOllamaManager(unittest.TestCase):
     @patch("os.path.isfile")
     def test_find_ollama_binary_windows_fallback(self, mock_isfile, mock_which):
         def isfile_side_effect(path):
-            return "Programs\\Ollama\\ollama.exe" in path
+            return "Programs/Ollama/ollama.exe" in path.replace("\\", "/")
 
         mock_isfile.side_effect = isfile_side_effect
         with patch("sys.platform", "win32"):
             path = find_ollama_binary()
             self.assertIsNotNone(path)
             self.assertIn("ollama.exe", path)
+
+    @patch("shutil.which", return_value=None)
+    @patch("os.path.isfile")
+    def test_find_ollama_binary_linux_fallback(self, mock_isfile, mock_which):
+        def isfile_side_effect(path):
+            return path == "/usr/local/bin/ollama"
+
+        mock_isfile.side_effect = isfile_side_effect
+        with patch("sys.platform", "linux"):
+            path = find_ollama_binary()
+            self.assertEqual(path, os.path.abspath("/usr/local/bin/ollama"))
+
+    @patch("engine.ollama_manager.find_ollama_binary", return_value="/usr/local/bin/ollama")
+    @patch("subprocess.Popen")
+    @patch("engine.ollama_manager.check_ollama_status")
+    def test_start_service_posix_start_new_session(self, mock_status, mock_popen, mock_find):
+        mock_proc = MagicMock()
+        mock_proc.poll.return_value = None
+        mock_popen.return_value = mock_proc
+        mock_status.side_effect = [False, True]
+
+        with patch("sys.platform", "linux"), patch("os.name", "posix"):
+            success, _ = self.manager.start_service(timeout=2.0)
+
+        self.assertTrue(success)
+        self.assertTrue(mock_popen.call_args.kwargs.get("start_new_session"))
 
     @patch("shutil.which", return_value=None)
     @patch("os.path.isfile", return_value=False)

@@ -182,7 +182,7 @@ class StagedFileList(ctk.CTkFrame):
     def browse_files(self) -> None:
         """Opens native file dialog for multi-document selection."""
         file_types = [
-            ("Supported Documents", "*.pptx;*.xlsx;*.docx;*.pdf"),
+            ("Supported Documents", "*.pptx *.xlsx *.docx *.pdf"),
             ("PowerPoint", "*.pptx"),
             ("Excel", "*.xlsx"),
             ("Word", "*.docx"),
@@ -297,7 +297,7 @@ class StagedFileList(ctk.CTkFrame):
 
             # Inline Engine Selector
             is_mt = "machine" in item.mode.lower() or "nmt" in item.mode.lower()
-            initial_mode_disp = "⚡ MT" if is_mt else "🧠 AI"
+            initial_mode_disp = "⚡ MT" if is_mt else "★ AI"
 
             def on_mode_change(new_disp: str, target_item=item):
                 target_item.mode = "machine_translation" if "MT" in new_disp else "ai_translation"
@@ -306,7 +306,7 @@ class StagedFileList(ctk.CTkFrame):
 
             mode_combo = ctk.CTkComboBox(
                 ctrls,
-                values=["⚡ MT", "🧠 AI"],
+                values=["⚡ MT", "★ AI"],
                 variable=ctk.StringVar(value=initial_mode_disp),
                 width=80,
                 height=26,

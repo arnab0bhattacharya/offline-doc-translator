@@ -199,7 +199,8 @@ class BaseFormatHandler(ABC):
 
                 # 5. Path traversal check (Zip Slip)
                 for member in members:
-                    member_path = os.path.abspath(os.path.join(target_root, member.filename))
+                    normalized_name = member.filename.replace("\\", "/")
+                    member_path = os.path.abspath(os.path.join(target_root, normalized_name))
                     if os.path.commonpath([target_root, member_path]) != target_root:
                         raise ZipSecurityError(
                             detail=f"Unsafe archive member: {member.filename}",

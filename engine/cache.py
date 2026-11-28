@@ -12,6 +12,9 @@ import json
 import logging
 import os
 import platform
+import re
+import secrets
+import subprocess
 import sys
 import tempfile
 import time
@@ -36,6 +39,7 @@ except ImportError:
 
 CACHE_TTL_DAYS = 30
 CACHE_SALT_DEFAULT = b"offline-doc-translator-cache-salt-v1"
+CACHE_SALT_V2 = b"offline-doc-translator-cache-salt-v2"
 
 
 class CachePolicy(str, Enum):
@@ -46,11 +50,114 @@ class CachePolicy(str, Enum):
     PLAINTEXT_PERSISTENT = "plaintext_persistent"
 
 
-def derive_machine_key(salt: bytes | None = None) -> bytes:
+def _set_private_permissions(path: str, is_dir: bool = False) -> None:
+    """Restricts file or directory permissions to the current user on POSIX systems."""
+    if os.name != "posix":
+        return
+    try:
+        os.chmod(path, 0o700 if is_dir else 0o600)
+    except OSError:
+        pass
+
+
+def _read_os_machine_id() -> str:
+    """Reads a stable OS-level machine identifier on Windows, Linux, or macOS."""
+    if sys.platform == "win32":
+        try:
+            import winreg
+
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography") as rk:
+                guid, _ = winreg.QueryValueEx(rk, "MachineGuid")
+                if guid and str(guid).strip():
+                    return str(guid).strip()
+        except Exception:
+            pass
+    elif sys.platform.startswith("linux"):
+        for candidate in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+            try:
+                if os.path.isfile(candidate):
+                    with open(candidate, encoding="utf-8") as f:
+                        val = f.read().strip()
+                    if val:
+                        return val
+            except OSError:
+                pass
+    elif sys.platform == "darwin":
+        try:
+            out = subprocess.check_output(
+                ["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+            )
+            match = re.search(r'"IOPlatformUUID"\s*=\s*"([^"]+)"', out)
+            if match:
+                return match.group(1).strip()
+        except Exception:
+            pass
+    return ""
+
+
+def _get_user_seed_path() -> str:
+    """Returns the per-user private seed file path used to harden machine cache keys."""
+    env_key_file = os.environ.get("TRANSLATION_CACHE_KEY_FILE")
+    if env_key_file:
+        return os.path.abspath(env_key_file)
+
+    env_cache_dir = os.environ.get("TRANSLATION_CACHE_DIR")
+    if env_cache_dir:
+        return os.path.join(os.path.abspath(env_cache_dir), ".cache_key_seed")
+
+    if sys.platform == "win32" and os.environ.get("LOCALAPPDATA"):
+        return os.path.join(os.environ["LOCALAPPDATA"], "OfflineDocumentTranslator", ".cache_key_seed")
+
+    xdg_config = os.environ.get("XDG_CONFIG_HOME")
+    base_cfg = os.path.abspath(xdg_config) if xdg_config else os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base_cfg, "OfflineDocumentTranslator", ".cache_key_seed")
+
+
+def _get_or_create_user_seed() -> str:
+    """Loads or atomically creates a 0600 per-user random seed for key derivation."""
+    seed_path = _get_user_seed_path()
+    try:
+        if os.path.isfile(seed_path):
+            with open(seed_path, encoding="utf-8") as f:
+                existing = f.read().strip()
+            if len(existing) >= 32:
+                _set_private_permissions(seed_path, is_dir=False)
+                return existing
+    except OSError:
+        pass
+
+    new_seed = secrets.token_hex(32)
+    seed_dir = os.path.dirname(os.path.abspath(seed_path))
+    temp_file = None
+    try:
+        os.makedirs(seed_dir, exist_ok=True)
+        _set_private_permissions(seed_dir, is_dir=True)
+        fd, temp_file = tempfile.mkstemp(prefix=".cache_key_seed_", suffix=".tmp", dir=seed_dir)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(new_seed)
+        _set_private_permissions(temp_file, is_dir=False)
+        os.replace(temp_file, seed_path)
+        temp_file = None
+        _set_private_permissions(seed_path, is_dir=False)
+        return new_seed
+    except OSError as err:
+        logging.debug("Could not persist per-user cache seed at '%s': %s", seed_path, err)
+        return ""
+    finally:
+        if temp_file and os.path.exists(temp_file):
+            try:
+                os.remove(temp_file)
+            except OSError:
+                pass
+
+
+def derive_legacy_machine_key(salt: bytes | None = None) -> bytes:
     """
-    Derives a deterministic, machine- and user-bound 32-byte urlsafe base64 Fernet key.
-    Combines Windows MachineGuid (if on Windows), hardware node UUID, platform hostname,
-    and current OS username, then hashes via PBKDF2HMAC (SHA-256, 100,000 iterations).
+    Legacy v1 machine-bound Fernet key derivation (retained strictly for transparent
+    non-destructive migration of existing encrypted caches).
     """
     if not HAS_CRYPTOGRAPHY or PBKDF2HMAC is None or hashes is None:
         raise RuntimeError("The 'cryptography' library is required to derive a Fernet key.")
@@ -75,12 +182,57 @@ def derive_machine_key(salt: bytes | None = None) -> bytes:
     parts.append(getpass.getuser() or os.environ.get("USERNAME", ""))
 
     material = ":".join(parts).encode("utf-8")
-    salt = salt or CACHE_SALT_DEFAULT
+    effective_salt = salt or CACHE_SALT_DEFAULT
 
     kdf = PBKDF2HMAC(
         algorithm=hashes.SHA256(),
         length=32,
-        salt=salt,
+        salt=effective_salt,
+        iterations=100_000,
+    )
+    return base64.urlsafe_b64encode(kdf.derive(material))
+
+
+def derive_machine_key(salt: bytes | None = None) -> bytes:
+    """
+    Derives a deterministic, machine- and user-bound 32-byte urlsafe base64 Fernet key.
+    Uses OS machine identity (Windows MachineGuid, Linux /etc/machine-id, macOS IOPlatformUUID),
+    current OS user identity, and a 0600 per-user random seed hashed via PBKDF2HMAC (SHA-256).
+    """
+    if not HAS_CRYPTOGRAPHY or PBKDF2HMAC is None or hashes is None:
+        raise RuntimeError("The 'cryptography' library is required to derive a Fernet key.")
+
+    parts = []
+    machine_id = _read_os_machine_id()
+    if machine_id:
+        parts.append(f"mid:{machine_id}")
+
+    if hasattr(os, "getuid"):
+        try:
+            parts.append(f"uid:{os.getuid()}")
+        except Exception:
+            pass
+
+    parts.append(getpass.getuser() or os.environ.get("USERNAME", ""))
+
+    if not machine_id:
+        parts.append(platform.node() or os.environ.get("COMPUTERNAME", ""))
+        try:
+            parts.append(str(uuid.getnode()))
+        except Exception:
+            pass
+
+    user_seed = _get_or_create_user_seed()
+    if user_seed:
+        parts.append(f"seed:{user_seed}")
+
+    material = ":".join(parts).encode("utf-8")
+    effective_salt = salt or CACHE_SALT_V2
+
+    kdf = PBKDF2HMAC(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=effective_salt,
         iterations=100_000,
     )
     return base64.urlsafe_b64encode(kdf.derive(material))
@@ -391,11 +543,14 @@ class JSONFileCache(TranslationCache):
         temp_file = None
         try:
             os.makedirs(cache_dir, exist_ok=True)
+            _set_private_permissions(cache_dir, is_dir=True)
             fd, temp_file = tempfile.mkstemp(prefix=".translation_cache_", suffix=".tmp", dir=cache_dir)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(self._data, f, ensure_ascii=False, indent=2)
+            _set_private_permissions(temp_file, is_dir=False)
             os.replace(temp_file, self.cache_file)
             temp_file = None
+            _set_private_permissions(self.cache_file, is_dir=False)
 
             # If this save was preceded by a legacy cache migration, delete the plaintext legacy file
             if self._migrated_from_legacy:
@@ -478,14 +633,24 @@ class EncryptedFileCache(JSONFileCache):
         self.key = key
         self.fallback_to_plain = fallback_to_plain
         self.fernet: Any | None = None
+        self._fallback_fernets: list[Any] = []
+        self._uses_auto_machine_key: bool = False
         self._crypto_available: bool = HAS_CRYPTOGRAPHY
         self._migrated_from_legacy: str | None = None
 
         if HAS_CRYPTOGRAPHY:
             try:
                 key_material = key if key is not None else os.environ.get("TRANSLATION_CACHE_KEY")
+                self._uses_auto_machine_key = key_material is None
                 derived_key = derive_fernet_key(key_material)
                 self.fernet = Fernet(derived_key)
+                if self._uses_auto_machine_key:
+                    try:
+                        legacy_key = derive_legacy_machine_key()
+                        if legacy_key != derived_key:
+                            self._fallback_fernets.append(Fernet(legacy_key))
+                    except Exception:
+                        pass
             except Exception as e:
                 if not fallback_to_plain:
                     raise
@@ -500,8 +665,42 @@ class EncryptedFileCache(JSONFileCache):
                 "[!] 'cryptography' library is not available; EncryptedFileCache operating in plaintext fallback mode."
             )
 
+    def _decrypt_with_fallbacks(self, raw_bytes: bytes) -> tuple[bytes | None, bool]:
+        """Attempts decryption with primary key, then legacy keys. Returns (plaintext_bytes, used_legacy)."""
+        if self.fernet is None:
+            return None, False
+        try:
+            return self.fernet.decrypt(raw_bytes), False
+        except (InvalidToken, Exception):
+            for fb_fernet in self._fallback_fernets:
+                try:
+                    return fb_fernet.decrypt(raw_bytes), True
+                except (InvalidToken, Exception):
+                    continue
+        return None, False
+
+    def _backup_unreadable_encrypted_file(self, raw_bytes: bytes) -> str | None:
+        """Preserves undecryptable encrypted bytes (never plaintext) before resetting."""
+        if not raw_bytes:
+            return None
+        backup_path = f"{self.cache_file}.unreadable.{int(time.time())}.bak"
+        try:
+            cache_dir = os.path.dirname(os.path.abspath(backup_path))
+            os.makedirs(cache_dir, exist_ok=True)
+            _set_private_permissions(cache_dir, is_dir=True)
+            fd, temp_file = tempfile.mkstemp(prefix=".unreadable_cache_", suffix=".tmp", dir=cache_dir)
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw_bytes)
+            _set_private_permissions(temp_file, is_dir=False)
+            os.replace(temp_file, backup_path)
+            _set_private_permissions(backup_path, is_dir=False)
+            return backup_path
+        except OSError:
+            return None
+
     def load(self, direction: str | None = None, legacy_candidates: list[str] | None = None) -> None:
         """Loads and decrypts cache file from disk, automatically triggering once-per-day TTL prune."""
+        needs_immediate_reencrypt = False
         if os.path.exists(self.cache_file):
             try:
                 with open(self.cache_file, "rb") as f:
@@ -516,14 +715,23 @@ class EncryptedFileCache(JSONFileCache):
                         self._data = json.loads(raw_bytes.decode("utf-8"))
                         self._migrated_from_legacy = self.cache_file
                     else:
-                        try:
-                            decrypted = self.fernet.decrypt(raw_bytes)
+                        decrypted, used_legacy = self._decrypt_with_fallbacks(raw_bytes)
+                        if decrypted is not None:
                             self._data = json.loads(decrypted.decode("utf-8"))
-                        except (InvalidToken, Exception) as decrypt_err:
+                            if used_legacy:
+                                needs_immediate_reencrypt = True
+                                logging.info(
+                                    "Migrated cache '%s' from legacy machine key; re-encrypting with v2 key.",
+                                    self.cache_file,
+                                )
+                        else:
+                            backup_path = None
+                            if self._uses_auto_machine_key:
+                                backup_path = self._backup_unreadable_encrypted_file(raw_bytes)
                             logging.warning(
-                                "[!] Warning: Failed to decrypt cache file '%s' (%s). Initializing fresh cache.",
+                                "[!] Warning: Failed to decrypt cache file '%s'%s. Initializing fresh cache.",
                                 self.cache_file,
-                                decrypt_err,
+                                f" (encrypted backup saved to '{backup_path}')" if backup_path else "",
                             )
                             self._data = {}
                 else:
@@ -569,11 +777,10 @@ class EncryptedFileCache(JSONFileCache):
                         if stripped.startswith(b"{") or stripped.startswith(b"["):
                             self._data = json.loads(raw_bytes.decode("utf-8"))
                         elif self.fernet is not None:
-                            try:
-                                decrypted = self.fernet.decrypt(raw_bytes)
-                                self._data = json.loads(decrypted.decode("utf-8"))
-                            except Exception:
+                            decrypted, _ = self._decrypt_with_fallbacks(raw_bytes)
+                            if decrypted is None:
                                 continue
+                            self._data = json.loads(decrypted.decode("utf-8"))
                         else:
                             continue
 
@@ -595,11 +802,13 @@ class EncryptedFileCache(JSONFileCache):
         meta = self._data.get("_meta", {})
         last_prune = meta.get("last_prune", 0)
         now = time.time()
+        pruned = 0
         if now - last_prune > 86400:
             pruned = self.prune(now)
             self._data.setdefault("_meta", {})["last_prune"] = now
-            if pruned > 0:
-                self.save()
+
+        if needs_immediate_reencrypt or pruned > 0:
+            self.save()
 
     def save(self, log_cb: Callable[[str], None] | None = None) -> None:
         """Atomically persists encrypted cache payload to disk."""
@@ -607,14 +816,17 @@ class EncryptedFileCache(JSONFileCache):
         temp_file = None
         try:
             os.makedirs(cache_dir, exist_ok=True)
+            _set_private_permissions(cache_dir, is_dir=True)
             fd, temp_file = tempfile.mkstemp(prefix=".translation_cache_enc_", suffix=".tmp", dir=cache_dir)
             plaintext = json.dumps(self._data, ensure_ascii=False, indent=2).encode("utf-8")
             payload = self.fernet.encrypt(plaintext) if self.fernet is not None else plaintext
 
             with os.fdopen(fd, "wb") as f:
                 f.write(payload)
+            _set_private_permissions(temp_file, is_dir=False)
             os.replace(temp_file, self.cache_file)
             temp_file = None
+            _set_private_permissions(self.cache_file, is_dir=False)
 
             # If this save was preceded by a legacy cache migration, delete the plaintext legacy file
             if self._migrated_from_legacy:

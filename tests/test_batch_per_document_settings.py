@@ -181,7 +181,7 @@ class TestJobRowBadges(unittest.TestCase):
         )
         row = JobRow(self.root, job=job)
         self.assertIn("EN → JA", row.direction_badge.cget("text"))
-        self.assertIn("🤖 gemma4", row.engine_badge.cget("text"))
+        self.assertIn("★ gemma4", row.engine_badge.cget("text"))
 
 
 class TestControllerBatchSpecs(unittest.TestCase):
@@ -272,7 +272,7 @@ class TestDocumentsViewStagingIntegration(unittest.TestCase):
         summary_text = view.staged_summary_label.configure.call_args.kwargs["text"]
         self.assertIn("Ready to queue 3 documents:", summary_text)
         self.assertIn("2 via ⚡ MT (JA→EN)", summary_text)
-        self.assertIn("1 via 🤖 AI (EN→JA)", summary_text)
+        self.assertIn("1 via ★ AI (EN→JA)", summary_text)
 
     def test_live_summary_cleared_on_empty(self):
         from gui.views.documents_view import DocumentsView

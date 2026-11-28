@@ -150,7 +150,7 @@ class TestBatchSummary(unittest.TestCase):
             "review_log_paths": ["rev.log"],
             "output_paths": ["out.docx"],
             "common_dir": "C:/out",
-            "formatted_text": "📊 Batch Summary\nFiles: 3 completed",
+            "formatted_text": "≡ Batch Summary\nFiles: 3 completed",
         }
         with patch.object(self.controller, "get_batch_summary", return_value=summary_data):
             DocumentsView._show_batch_summary(view)

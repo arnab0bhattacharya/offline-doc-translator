@@ -19,6 +19,7 @@ from engine.cache_locations import (
     get_cache_root_dir,
     get_cache_stats,
     get_job_cache_path,
+    get_quick_cache_path,
     is_owned_cache_file,
 )
 from engine.core import TranslationMode
@@ -199,6 +200,29 @@ class TestCacheLocations(unittest.TestCase):
         self.assertEqual(deleted_count, 6)
         remaining = os.listdir(self.doc_dir)
         self.assertEqual(remaining, ["unrelated_document.docx"])
+
+    def test_get_cache_root_dir_xdg_cache_home_on_linux(self):
+        xdg_dir = os.path.join(self.temp_root, "xdg_cache")
+        with (
+            patch("sys.platform", "linux"),
+            patch.dict(os.environ, {"XDG_CACHE_HOME": xdg_dir}, clear=False),
+        ):
+            os.environ.pop("TRANSLATION_CACHE_DIR", None)
+            root = get_cache_root_dir()
+            self.assertEqual(
+                os.path.abspath(root),
+                os.path.abspath(os.path.join(xdg_dir, "OfflineDocumentTranslator", "cache")),
+            )
+            self.assertTrue(os.path.isdir(root))
+            if os.name == "posix":
+                self.assertEqual(os.stat(root).st_mode & 0o777, 0o700)
+
+    def test_get_quick_cache_path_uses_central_cache_dir(self):
+        with patch.dict(os.environ, {"TRANSLATION_CACHE_DIR": self.cache_dir}):
+            q_path = get_quick_cache_path(mode=TranslationMode.MACHINE_TRANSLATION)
+            self.assertEqual(os.path.dirname(q_path), os.path.abspath(self.cache_dir))
+            self.assertTrue(os.path.basename(q_path).startswith("cache_machine_translation_"))
+            self.assertTrue(q_path.endswith(".enc"))
 
 
 if __name__ == "__main__":

@@ -10,4 +10,4 @@ tkinterdnd2>=0.4.2
 certifi>=2024.0.0
 lxml==6.1.1
 defusedxml==0.7.1
-cryptography==49.0.0
+cryptography==50.0.0

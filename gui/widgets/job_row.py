@@ -5,14 +5,13 @@ Reusable widget representing a single active, queued, or completed translation j
 """
 
 import os
-import subprocess
-import sys
 import time
 from collections.abc import Callable
 from tkinter import messagebox
 
 import customtkinter as ctk
 
+from engine.platform_utils import open_file_in_os, open_folder_in_os
 from engine.queue_manager import JobStatus, TranslationJob, format_eta
 from gui.theme import THEME
 
@@ -91,7 +90,7 @@ class JobRow(ctk.CTkFrame):
         else:
             model = getattr(job, "model_name", "") or "AI"
             short_model = model.split(":")[0]
-            engine_text = f"🤖 {short_model}"
+            engine_text = f"★ {short_model}"
         self.engine_badge = ctk.CTkLabel(
             self,
             text=f" {engine_text} ",
@@ -133,7 +132,7 @@ class JobRow(ctk.CTkFrame):
         # Micro Action Buttons (displayed after job completion)
         self.open_file_button = ctk.CTkButton(
             self.actions_frame,
-            text="📄",
+            text="▤",
             width=24,
             height=22,
             font=ctk.CTkFont(size=11),
@@ -145,7 +144,7 @@ class JobRow(ctk.CTkFrame):
 
         self.open_folder_button = ctk.CTkButton(
             self.actions_frame,
-            text="📁",
+            text="▣",
             width=24,
             height=22,
             font=ctk.CTkFont(size=11),
@@ -204,10 +203,7 @@ class JobRow(ctk.CTkFrame):
             messagebox.showwarning("File Not Found", f"Output file does not exist:\n{target}")
             return
         try:
-            if sys.platform == "win32":
-                os.startfile(target)
-            else:
-                subprocess.Popen(["xdg-open", target])
+            open_file_in_os(target)
         except Exception as e:
             messagebox.showerror("Cannot Open File", str(e))
 
@@ -216,17 +212,7 @@ class JobRow(ctk.CTkFrame):
         if not target:
             return
         try:
-            abs_path = os.path.abspath(target)
-            if sys.platform == "win32":
-                if os.path.exists(abs_path):
-                    subprocess.Popen(["explorer", "/select,", abs_path])
-                else:
-                    d = os.path.dirname(abs_path)
-                    if os.path.exists(d):
-                        subprocess.Popen(["explorer", d])
-            else:
-                d = os.path.dirname(abs_path) if os.path.isfile(abs_path) else abs_path
-                subprocess.Popen(["xdg-open", d])
+            open_folder_in_os(target, select_file=True)
         except Exception as e:
             messagebox.showerror("Cannot Open Folder", str(e))
 
@@ -236,10 +222,7 @@ class JobRow(ctk.CTkFrame):
             messagebox.showinfo("No Review Log", "No review log was generated for this job.")
             return
         try:
-            if sys.platform == "win32":
-                os.startfile(target)
-            else:
-                subprocess.Popen(["xdg-open", target])
+            open_file_in_os(target)
         except Exception as e:
             messagebox.showerror("Cannot Open Review Log", str(e))
 
@@ -273,9 +256,9 @@ class JobRow(ctk.CTkFrame):
                 msg = msg[:18] + "..."
 
             if eta_str:
-                status_text = f"🔄 {job.progress:.0f}% ({eta_str}) {msg}".strip()
+                status_text = f"↻ {job.progress:.0f}% ({eta_str}) {msg}".strip()
             else:
-                status_text = f"🔄 {job.progress:.0f}% {msg}".strip()
+                status_text = f"↻ {job.progress:.0f}% {msg}".strip()
 
             self.st_label.configure(text=status_text, text_color=THEME["primary"], cursor="")
             self.st_label.unbind("<Button-1>")

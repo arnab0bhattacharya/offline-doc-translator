@@ -1,0 +1,96 @@
+name: CI - Lint, Test & Build (Linux + Windows)
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  lint:
+    name: Ruff & Bandit Security Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install lint and security tools
+        run: python -m pip install --upgrade pip ruff bandit
+      - name: Run lint and security checks
+        run: python lint.py --ci
+
+  test-and-build:
+    name: Test & Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Linux GUI, Tk, and Japanese font dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-tk tk xvfb xdg-utils fonts-noto-cjk
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip install pytest pyinstaller
+
+      - name: Run full test suite (Linux with virtual display)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a python -m pytest -v -ra --junitxml=pytest-report.xml
+
+      - name: Run full test suite (Windows)
+        if: runner.os == 'Windows'
+        run: python -m pytest -v -ra --junitxml=pytest-report.xml
+
+      - name: Verify zero skipped, failed, or errored tests
+        shell: python
+        run: |
+          import xml.etree.ElementTree as ET
+          root = ET.parse("pytest-report.xml").getroot()
+          suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
+          tests = sum(int(s.attrib.get("tests", 0)) for s in suites)
+          skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
+          failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
+          errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
+          print(f"Tests: {tests}, Failures: {failures}, Errors: {errors}, Skipped: {skipped}")
+          assert tests > 0, "No tests ran!"
+          assert skipped == 0, f"{skipped} test(s) were skipped!"
+          assert failures == 0 and errors == 0, "Tests failed!"
+
+      - name: Build packaged application
+        run: python build.py --package
+
+      - name: Smoke-test frozen binary (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          ./dist/OfflineTranslator/OfflineTranslator --help
+          xvfb-run -a python -c "import subprocess, time; p = subprocess.Popen(['./dist/OfflineTranslator/OfflineTranslator']); time.sleep(3); rc = p.poll(); assert rc is None, f'GUI exited early with code {rc}'; p.terminate(); p.wait(timeout=5)"
+
+      - name: Smoke-test frozen binary (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          python -c "import subprocess; subprocess.run([r'.\dist\OfflineTranslator\OfflineTranslator.exe', '--help'], check=True)"
+          python -c "import subprocess, time; p = subprocess.Popen([r'.\dist\OfflineTranslator\OfflineTranslator.exe']); time.sleep(4); rc = p.poll(); assert rc is None, f'GUI exited early with code {rc}'; p.terminate(); p.wait(timeout=5)"
+
+      - name: Upload packaged build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: OfflineTranslator-${{ runner.os }}
+          path: |
+            dist/OfflineTranslator-*.tar.gz
+            dist/OfflineTranslator-*.zip

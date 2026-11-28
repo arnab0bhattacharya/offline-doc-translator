@@ -22,6 +22,7 @@ from engine.cache import (
     NullCache,
     TranslationCache,
     derive_fernet_key,
+    derive_legacy_machine_key,
     derive_machine_key,
 )
 from engine.core import TranslationEngine, TranslationMode
@@ -260,6 +261,64 @@ class TestKeyDerivation(unittest.TestCase):
         # 4. None falls back to machine key
         derived_none = derive_fernet_key(None)
         self.assertEqual(derived_none, derive_machine_key())
+
+    def test_derive_machine_key_linux_machine_id_and_stability(self):
+        with tempfile.TemporaryDirectory() as td:
+            seed_file = os.path.join(td, "seed.key")
+            mid_file = os.path.join(td, "machine-id")
+            with open(mid_file, "w", encoding="utf-8") as f:
+                f.write("11112222333344445555666677778888\n")
+
+            with (
+                patch.dict(os.environ, {"TRANSLATION_CACHE_KEY_FILE": seed_file}),
+                patch("sys.platform", "linux"),
+                patch("engine.cache._read_os_machine_id", return_value="11112222333344445555666677778888"),
+                patch("uuid.getnode", side_effect=[111111111111, 222222222222]),
+            ):
+                # Stable even when uuid.getnode() fluctuates (e.g., VPN / Wi-Fi MAC change)
+                k1 = derive_machine_key()
+                k2 = derive_machine_key()
+                self.assertEqual(k1, k2)
+
+            with (
+                patch.dict(os.environ, {"TRANSLATION_CACHE_KEY_FILE": seed_file}),
+                patch("sys.platform", "linux"),
+                patch("engine.cache._read_os_machine_id", return_value="aaaabbbbccccddddeeeeffff00001111"),
+            ):
+                k_other = derive_machine_key()
+                self.assertNotEqual(k1, k_other)
+
+            if os.name == "posix":
+                mode = os.stat(seed_file).st_mode & 0o777
+                self.assertEqual(mode, 0o600)
+
+    def test_read_os_machine_id_linux_files(self):
+        from engine.cache import _read_os_machine_id
+
+        with tempfile.TemporaryDirectory() as td:
+            etc_mid = os.path.join(td, "etc_machine_id")
+            with open(etc_mid, "w", encoding="utf-8") as f:
+                f.write("deadbeef12345678\n")
+
+            orig_isfile = os.path.isfile
+            orig_open = open
+
+            def fake_isfile(path):
+                if path == "/etc/machine-id":
+                    return True
+                return orig_isfile(path)
+
+            def fake_open(path, *args, **kwargs):
+                if path == "/etc/machine-id":
+                    return orig_open(etc_mid, *args, **kwargs)
+                return orig_open(path, *args, **kwargs)
+
+            with (
+                patch("sys.platform", "linux"),
+                patch("os.path.isfile", side_effect=fake_isfile),
+                patch("builtins.open", side_effect=fake_open),
+            ):
+                self.assertEqual(_read_os_machine_id(), "deadbeef12345678")
 
 
 class TestEncryptedFileCache(unittest.TestCase):
@@ -567,6 +626,67 @@ class TestCachePolicyAndPrivacyDefaults(unittest.TestCase):
             # Must NOT be JSONFileCache (which writes plaintext)
             self.assertNotIsInstance(engine.cache_mgr, JSONFileCache)
             self.assertIsInstance(engine.cache_mgr, NullCache)
+
+    def test_legacy_v1_to_v2_key_migration_preserves_and_reencrypts_cache(self):
+        from cryptography.fernet import Fernet
+
+        with tempfile.TemporaryDirectory() as td:
+            seed_file = os.path.join(td, "seed.key")
+            cache_file = os.path.join(td, "cache_fast_nmt_scope.enc")
+            legacy_payload = {
+                "_meta": {"last_prune": time.time()},
+                "fast_nmt": {"ja2en": {"fp_mig": {"old_key": "Preserved Legacy Translation"}}},
+            }
+
+            with patch.dict(os.environ, {"TRANSLATION_CACHE_KEY_FILE": seed_file}):
+                v1_key = derive_legacy_machine_key()
+                raw_v1 = Fernet(v1_key).encrypt(json.dumps(legacy_payload).encode("utf-8"))
+                with open(cache_file, "wb") as f:
+                    f.write(raw_v1)
+
+                # Load with new v2 EncryptedFileCache: must decrypt transparently and re-encrypt with v2
+                cache = EncryptedFileCache(cache_file=cache_file, key=None)
+                cache.load("ja2en")
+                self.assertEqual(
+                    cache.get("old_key", "ja2en", "fp_mig", mode="fast_nmt"),
+                    "Preserved Legacy Translation",
+                )
+
+                with open(cache_file, "rb") as f:
+                    upgraded_bytes = f.read()
+                self.assertTrue(upgraded_bytes.startswith(b"gAAAAA"))
+                self.assertNotIn(b"Preserved Legacy Translation", upgraded_bytes)
+
+                # Must now decrypt cleanly with v2 key and no longer require v1 key
+                v2_key = derive_machine_key()
+                self.assertNotEqual(v1_key, v2_key)
+                decrypted_v2 = json.loads(Fernet(v2_key).decrypt(upgraded_bytes).decode("utf-8"))
+                self.assertEqual(
+                    decrypted_v2["fast_nmt"]["ja2en"]["fp_mig"]["old_key"],
+                    "Preserved Legacy Translation",
+                )
+
+    def test_unreadable_auto_cache_creates_encrypted_backup_not_plaintext(self):
+        from cryptography.fernet import Fernet
+
+        with tempfile.TemporaryDirectory() as td:
+            seed_file = os.path.join(td, "seed.key")
+            cache_file = os.path.join(td, "cache_fast_nmt_corrupt.enc")
+            foreign_bytes = Fernet(Fernet.generate_key()).encrypt(b'{"secret": "cannot_read_with_wrong_key"}')
+            with open(cache_file, "wb") as f:
+                f.write(foreign_bytes)
+
+            with patch.dict(os.environ, {"TRANSLATION_CACHE_KEY_FILE": seed_file}):
+                cache = EncryptedFileCache(cache_file=cache_file, key=None)
+                cache.load("ja2en")
+
+            self.assertIsNone(cache.get("secret", "ja2en", "fp", mode="fast_nmt"))
+            backups = [fn for fn in os.listdir(td) if ".unreadable." in fn and fn.endswith(".bak")]
+            self.assertEqual(len(backups), 1)
+            with open(os.path.join(td, backups[0]), "rb") as bf:
+                backed_up = bf.read()
+            self.assertEqual(backed_up, foreign_bytes)
+            self.assertNotIn(b"cannot_read_with_wrong_key", backed_up)
 
 
 if __name__ == "__main__":

@@ -63,13 +63,28 @@ def query_cpu_name() -> str:
     elif sys.platform.startswith("linux"):
         try:
             with open("/proc/cpuinfo", encoding="utf-8") as f:
-                for line in f:
-                    if "model name" in line:
-                        return line.split(":", 1)[1].strip()
+                lines = f.readlines()
+            for field_name in ("model name", "Hardware", "Processor"):
+                for line in lines:
+                    if line.lower().startswith(field_name.lower()) and ":" in line:
+                        val = line.split(":", 1)[1].strip()
+                        if val:
+                            return val
+        except Exception:
+            pass
+        try:
+            import subprocess
+
+            out = subprocess.check_output(["lscpu"], text=True, stderr=subprocess.DEVNULL, timeout=2.0)
+            for line in out.splitlines():
+                if line.lower().startswith("model name:") and ":" in line:
+                    val = line.split(":", 1)[1].strip()
+                    if val:
+                        return val
         except Exception:
             pass
 
-    return platform.processor() or "Unknown Processor"
+    return platform.processor() or platform.machine() or "Unknown Processor"
 
 
 def query_installed_gpus() -> list[str]:
@@ -98,6 +113,55 @@ def query_installed_gpus() -> list[str]:
                     break
         except Exception:
             pass
+    elif sys.platform.startswith("linux"):
+        import subprocess
+
+        try:
+            out = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+            )
+            for line in out.splitlines():
+                name = line.strip()
+                if name and name not in gpus:
+                    gpus.append(name)
+        except Exception:
+            pass
+
+        if not gpus:
+            try:
+                out = subprocess.check_output(["lspci"], text=True, stderr=subprocess.DEVNULL, timeout=2.0)
+                for line in out.splitlines():
+                    if any(tag in line for tag in ("VGA compatible controller", "3D controller", "Display controller")):
+                        desc = line.split(":", 2)[-1].strip()
+                        if desc and desc not in gpus:
+                            gpus.append(desc)
+            except Exception:
+                pass
+
+        if not gpus:
+            vendor_map = {
+                "0x10de": "NVIDIA GPU",
+                "0x1002": "AMD Radeon Graphics",
+                "0x8086": "Intel Graphics",
+            }
+            drm_dir = "/sys/class/drm"
+            if os.path.isdir(drm_dir):
+                try:
+                    for entry in sorted(os.listdir(drm_dir)):
+                        if not entry.startswith("card") or "-" in entry:
+                            continue
+                        vendor_path = os.path.join(drm_dir, entry, "device", "vendor")
+                        if os.path.isfile(vendor_path):
+                            with open(vendor_path, encoding="utf-8") as vf:
+                                vid = vf.read().strip().lower()
+                            label = vendor_map.get(vid)
+                            if label and label not in gpus:
+                                gpus.append(label)
+                except OSError:
+                    pass
 
     return gpus or ["Integrated Graphics"]
 

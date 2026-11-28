@@ -2,9 +2,12 @@ psutil==7.2.2
 requests==2.34.2
 tqdm==4.70.0
 PyMuPDF==1.28.2
-argostranslate==1.11.0
 ctranslate2==4.8.1
+sentencepiece>=0.2.0
 customtkinter==6.0.0
+pillow>=10.0.0
+tkinterdnd2>=0.4.2
+certifi>=2024.0.0
 lxml==6.1.1
 defusedxml==0.7.1
 cryptography==49.0.0

@@ -14,6 +14,7 @@ from .cache import (
     NullCache,
     TranslationCache,
     derive_fernet_key,
+    derive_legacy_machine_key,
     derive_machine_key,
 )
 from .core import (
@@ -103,6 +104,7 @@ __all__ = [
     "contains_japanese",
     "contains_latin",
     "derive_fernet_key",
+    "derive_legacy_machine_key",
     "derive_machine_key",
     "download_madlad_model",
     "escape_xml",

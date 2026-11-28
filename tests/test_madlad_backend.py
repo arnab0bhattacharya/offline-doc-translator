@@ -395,6 +395,20 @@ class TestMADLADManager(unittest.TestCase):
             ca_certs = ctx.get_ca_certs()
             self.assertGreater(len(ca_certs), 0)
 
+    def test_system_ssl_adapter_certifi_fallback_when_default_empty(self):
+        """Verifies certifi CA bundle fallback when frozen Linux OS cert store yields zero certs."""
+        adapter = _SystemSSLAdapter()
+        mock_ctx = MagicMock()
+        mock_ctx.get_ca_certs.return_value = []
+        fake_ca = "/opt/certs/cacert.pem"
+        with (
+            patch("engine.madlad_manager.create_urllib3_context", return_value=mock_ctx),
+            patch("certifi.where", return_value=fake_ca),
+        ):
+            ctx = adapter._get_ssl_context()
+            self.assertIs(ctx, mock_ctx)
+            mock_ctx.load_verify_locations.assert_called_once_with(cafile=fake_ca)
+
     def test_create_secure_session_mounts_adapter(self):
         """Verifies create_secure_session mounts _SystemSSLAdapter on both http and https."""
         from engine.madlad_manager import create_secure_session

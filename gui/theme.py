@@ -59,7 +59,69 @@ GEMMA_PRESETS = [
 
 import logging
 import os
+import sys
 from collections.abc import Callable
+
+# ── Cross-Platform UI Symbols (Strict BMP <= U+FFFF for Linux/Windows Tk 8.6) ──
+UI_ICONS = {
+    "mt": "⚡",
+    "ai": "★",
+    "file": "▤",
+    "folder": "▣",
+    "upload": "⊕",
+    "running": "↻",
+    "done": "✅",
+    "warn": "⚠",
+    "error": "❌",
+    "queued": "⏳",
+    "cancelled": "⛔",
+    "cancel": "✕",
+    "play": "▶",
+    "pause": "⏸",
+    "stop": "⏹",
+    "add": "➕",
+    "download": "⬇",
+    "refresh": "↻",
+    "sun": "☀",
+    "moon": "☾",
+    "summary": "≡",
+    "copy": "❐",
+    "clear": "✂",
+    "save": "⬇",
+    "load": "⊕",
+}
+
+
+def get_mono_font_family() -> str:
+    """
+    Returns an available monospace font family for the current OS.
+    Falls back cleanly on Linux where Microsoft Consolas is not installed.
+    """
+    if sys.platform == "win32":
+        return "Consolas"
+    if sys.platform == "darwin":
+        return "Menlo"
+
+    candidates = (
+        "Noto Sans Mono CJK JP",
+        "DejaVu Sans Mono",
+        "Liberation Mono",
+        "Ubuntu Mono",
+        "Noto Sans Mono",
+    )
+    try:
+        import tkinter as tk
+        import tkinter.font as tkfont
+
+        if tk._default_root is not None:
+            available = set(tkfont.families())
+            for fam in candidates:
+                if fam in available:
+                    return fam
+    except Exception:
+        pass
+    return "TkFixedFont"
+
 
 logger = logging.getLogger("offline_translator.glossary")
 
@@ -67,6 +129,8 @@ MAX_GLOSSARY_ENTRIES: int = 10_000
 MAX_TERM_LENGTH: int = 200
 GLOSSARY_DIR: str = os.path.expanduser("~/.offline-translator")
 LAST_GLOSSARY_PATH: str = os.path.join(GLOSSARY_DIR, "last_glossary.txt")
+SETTINGS_DIR: str = GLOSSARY_DIR
+SETTINGS_FILE: str = os.path.join(SETTINGS_DIR, "settings.json")
 
 
 def parse_glossary_text(

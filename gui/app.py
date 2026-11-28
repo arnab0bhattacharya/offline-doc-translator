@@ -30,6 +30,7 @@ if sys.platform == "win32":
 from engine.backend_madlad import MADLADBackend
 from engine.queue_manager import JobStatus, TranslationJob
 from gui.controllers import TranslationController
+from gui.dnd_helper import create_dnd_root
 from gui.theme import THEME
 from gui.views import DocumentsView, QuickView, SystemView
 
@@ -105,19 +106,20 @@ class TranslatorApp:
             os.path.join(os.path.dirname(sys.executable), "_internal", "assets"),
         ]
 
-        # 1. Try native .ico
-        for d in search_dirs:
-            if not d:
-                continue
-            ico = os.path.join(d, "icon.ico") if not d.endswith("icon.ico") else d
-            if os.path.isfile(ico):
-                try:
-                    self.root.iconbitmap(ico)
-                    break
-                except Exception:
-                    pass
+        # 1. Try native .ico on Windows only
+        if sys.platform == "win32":
+            for d in search_dirs:
+                if not d:
+                    continue
+                ico = os.path.join(d, "icon.ico") if not d.endswith("icon.ico") else d
+                if os.path.isfile(ico):
+                    try:
+                        self.root.iconbitmap(ico)
+                        break
+                    except Exception:
+                        pass
 
-        # 2. Try PNG fallback
+        # 2. Load PNG icon via iconphoto (primary on Linux/macOS, fallback on Windows)
         for d in search_dirs:
             if not d:
                 continue
@@ -127,6 +129,7 @@ class TranslatorApp:
                     from PIL import Image, ImageTk
 
                     img = ImageTk.PhotoImage(Image.open(png))
+                    self._icon_photo = img  # Prevent Python GC from clearing icon on Linux
                     self.root.iconphoto(True, img)
                     break
                 except Exception:
@@ -319,7 +322,7 @@ class TranslatorApp:
     def _toggle_theme(self):
         if self._is_dark:
             ctk.set_appearance_mode("light")
-            self.theme_toggle_btn.configure(text="🌙  Dark Mode")
+            self.theme_toggle_btn.configure(text="☾  Dark Mode")
             self._is_dark = False
         else:
             ctk.set_appearance_mode("dark")
@@ -416,9 +419,9 @@ class TranslatorApp:
                 if len(msg) > 20:
                     msg = msg[:18] + "..."
                 if eta_str:
-                    status_text = f"🔄 {job.progress:.0f}% ({eta_str}) {msg}".strip()
+                    status_text = f"↻ {job.progress:.0f}% ({eta_str}) {msg}".strip()
                 else:
-                    status_text = f"🔄 {job.progress:.0f}% {msg}".strip()
+                    status_text = f"↻ {job.progress:.0f}% {msg}".strip()
                 st_label.configure(text=status_text, text_color=THEME["primary"], cursor="")
                 st_label.unbind("<Button-1>")
             elif job.status == JobStatus.COMPLETED:
@@ -516,7 +519,7 @@ def launch_gui():
     ctk.set_appearance_mode("dark")
     ctk.set_default_color_theme("blue")
 
-    root = ctk.CTk()
+    root = create_dnd_root()
     app = TranslatorApp(root)
 
     def on_close():

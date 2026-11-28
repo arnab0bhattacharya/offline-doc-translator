@@ -14,6 +14,8 @@ import customtkinter as ctk
 import requests
 
 from engine.backend_madlad import MADLADBackend
+from engine.cache import CachePolicy
+from engine.cache_locations import get_quick_cache_path
 from engine.core import (
     TranslationEngine,
     TranslationMode,
@@ -22,18 +24,19 @@ from engine.core import (
 from engine.madlad_manager import check_madlad_installed
 from engine.ollama_manager import get_ollama_manager
 from engine.preflight import check_ollama_status
-from gui.dnd_helper import is_point_in_widget
+from gui.dnd_helper import is_point_in_widget, parse_tkdnd_drop_data, register_tkdnd_drop
 from gui.theme import (
     GLOSSARY_DIR,
     LANGUAGE_PAIRS,
     LAST_GLOSSARY_PATH,
     PINNED_OLLAMA_MODEL,
     THEME,
+    get_mono_font_family,
     parse_glossary_text,
 )
 
 QUICK_MODE_MT = "⚡ Machine Translation (MADLAD-400 3B)"
-QUICK_MODE_AI = "🤖 AI Translation (Ollama)"
+QUICK_MODE_AI = "★ AI Translation (Ollama)"
 QUICK_MODE_OPTIONS = [QUICK_MODE_MT, QUICK_MODE_AI]
 
 
@@ -142,7 +145,7 @@ class QuickView(ctk.CTkFrame):
         # Copy & Clear
         ctk.CTkButton(
             tb_inner,
-            text="📋 Copy",
+            text="❐ Copy",
             width=70,
             height=28,
             fg_color=THEME["btn_secondary"],
@@ -153,7 +156,7 @@ class QuickView(ctk.CTkFrame):
 
         ctk.CTkButton(
             tb_inner,
-            text="🗑 Clear",
+            text="✂ Clear",
             width=70,
             height=28,
             fg_color=THEME["btn_secondary"],
@@ -180,7 +183,7 @@ class QuickView(ctk.CTkFrame):
 
         self.glossary_save_btn = ctk.CTkButton(
             glossary_toggle_frame,
-            text="💾 Save",
+            text="⬇ Save",
             width=80,
             height=30,
             font=ctk.CTkFont(size=11),
@@ -193,7 +196,7 @@ class QuickView(ctk.CTkFrame):
 
         self.glossary_load_btn = ctk.CTkButton(
             glossary_toggle_frame,
-            text="📥 Load",
+            text="⊕ Load",
             width=80,
             height=30,
             font=ctk.CTkFont(size=11),
@@ -208,7 +211,7 @@ class QuickView(ctk.CTkFrame):
         self.glossary_text = ctk.CTkTextbox(
             self.glossary_drawer,
             height=100,
-            font=ctk.CTkFont(family="Consolas", size=11),
+            font=ctk.CTkFont(family=get_mono_font_family(), size=11),
             fg_color=THEME["staging_bg"],
         )
         self.glossary_text.pack(fill="x", pady=(0, 6))
@@ -429,6 +432,10 @@ class QuickView(ctk.CTkFrame):
 
             glossary = parse_glossary_text(self.glossary_text.get("0.0", "end"))
             mode = TranslationMode.AI_TRANSLATION if is_ai else TranslationMode.MACHINE_TRANSLATION
+            ctrl = getattr(self, "controller", None)
+            ctrl_policy = getattr(ctrl, "default_cache_policy", None)
+            cache_policy = ctrl_policy if isinstance(ctrl_policy, CachePolicy) else CachePolicy.ENCRYPTED_PERSISTENT
+            cache_file = get_quick_cache_path(mode=mode, cache_policy=cache_policy)
 
             # Instantiate unified TranslationEngine (exact same pipeline as document translator)
             engine = TranslationEngine(
@@ -436,6 +443,8 @@ class QuickView(ctk.CTkFrame):
                 model_name=model,
                 glossary=glossary,
                 context_window=4096,
+                cache_file=cache_file,
+                cache_policy=cache_policy,
             )
             if self.madlad_backend is not None:
                 engine.set_backend(self.madlad_backend, mode=TranslationMode.MACHINE_TRANSLATION)
@@ -490,7 +499,7 @@ class QuickView(ctk.CTkFrame):
         if text:
             self.clipboard_clear()
             self.clipboard_append(text)
-            self.quick_status.configure(text="📋 Copied to clipboard!", text_color=THEME["success"])
+            self.quick_status.configure(text="❐ Copied to clipboard!", text_color=THEME["success"])
 
     def _clear_quick_text(self) -> None:
         self.quick_source.delete("0.0", "end")
@@ -608,7 +617,7 @@ class QuickView(ctk.CTkFrame):
             if warnings:
                 msg += f" (Warnings: {'; '.join(warnings)})"
                 messagebox.showwarning("Glossary Limits", "\n".join(warnings))
-            self.quick_status.configure(text=f"📋 {msg}", text_color=THEME["success"])
+            self.quick_status.configure(text=f"❐ {msg}", text_color=THEME["success"])
             self.persist_glossary()
         except Exception as e:
             messagebox.showerror("Glossary Load Error", f"Failed to load glossary file:\n{e}")
@@ -633,27 +642,20 @@ class QuickView(ctk.CTkFrame):
             with open(dest, "w", encoding="utf-8") as f:
                 f.write(content + "\n")
             self.quick_status.configure(
-                text=f"💾 Saved glossary to {os.path.basename(dest)}.", text_color=THEME["success"]
+                text=f"⬇ Saved glossary to {os.path.basename(dest)}.", text_color=THEME["success"]
             )
         except Exception as e:
             messagebox.showerror("Glossary Save Error", f"Failed to save glossary:\n{e}")
 
     def _setup_dnd(self):
-        """Initializes drag-and-drop support via Tkinter extensions if available."""
-        for w in (self.glossary_drawer, self.glossary_text):
-            if hasattr(w, "drop_target_register"):
-                try:
-                    w.drop_target_register("DND_Files")
-                    w.dnd_bind("<<Drop>>", self._on_tkdnd_drop)
-                except Exception:
-                    pass
+        """Initializes cross-platform drag-and-drop support via TkDnD when available."""
+        for w in (self, self.glossary_drawer, self.glossary_text):
+            register_tkdnd_drop(w, self._on_window_drop)
 
     def _on_tkdnd_drop(self, event):
         """Handles dropped files from Tkinter DnD extension."""
         raw_data = getattr(event, "data", "")
-        if not raw_data:
-            return
-        files = [p.strip().strip("{}") for p in raw_data.split()]
+        files = parse_tkdnd_drop_data(self, raw_data)
         if files:
             self._load_glossary_file(files[0])
 

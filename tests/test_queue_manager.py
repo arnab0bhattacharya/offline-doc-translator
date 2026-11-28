@@ -621,7 +621,7 @@ def test_job_row_update_job_running_with_eta():
 
     assert st_lbl.configure.called
     text_val = st_lbl.configure.call_args.kwargs.get("text", "")
-    assert "🔄 45%" in text_val
+    assert "↻ 45%" in text_val
     assert "(~35s left)" in text_val
     assert "Translating text" in text_val
 
@@ -656,7 +656,7 @@ def test_job_row_update_job_running_without_eta():
     JobRow.update_job(row, job)
 
     text_val = st_lbl.configure.call_args.kwargs.get("text", "")
-    assert text_val == "🔄 0% Starting..."
+    assert text_val == "↻ 0% Starting..."
 
 
 def test_gui_widget_update_running_eta():
@@ -690,7 +690,7 @@ def test_gui_widget_update_running_eta():
 
     assert st_lbl.configure.called
     text_val = st_lbl.configure.call_args.kwargs.get("text", "")
-    assert "🔄 60%" in text_val
+    assert "↻ 60%" in text_val
     assert "(~2m left)" in text_val
 
 
@@ -813,26 +813,26 @@ def test_job_row_open_action_handlers(tmp_path):
     row._review_log_path = rev_file
 
     with patch("os.startfile", create=True) as mock_startfile, patch("subprocess.Popen") as mock_popen:
-        # 1. Open output file
-        JobRow._handle_open_file(row)
-        if sys.platform == "win32":
+        # 1. Test Windows path explicitly
+        with patch("sys.platform", "win32"):
+            JobRow._handle_open_file(row)
             mock_startfile.assert_called_with(out_file)
-        else:
-            assert mock_popen.called
-
-        # 2. Open containing folder (selects file on Windows)
-        JobRow._handle_open_folder(row)
-        if sys.platform == "win32":
+            JobRow._handle_open_folder(row)
             mock_popen.assert_called_with(["explorer", "/select,", os.path.abspath(out_file)])
-        else:
-            assert mock_popen.called
-
-        # 3. Open review log
-        JobRow._handle_open_review(row)
-        if sys.platform == "win32":
+            JobRow._handle_open_review(row)
             mock_startfile.assert_called_with(rev_file)
-        else:
-            assert mock_popen.called
+
+        mock_startfile.reset_mock()
+        mock_popen.reset_mock()
+
+        # 2. Test Linux path explicitly
+        with patch("sys.platform", "linux"):
+            JobRow._handle_open_file(row)
+            mock_popen.assert_called_with(["xdg-open", out_file])
+            JobRow._handle_open_folder(row)
+            mock_popen.assert_called_with(["xdg-open", os.path.dirname(os.path.abspath(out_file))])
+            JobRow._handle_open_review(row)
+            mock_popen.assert_called_with(["xdg-open", rev_file])
 
 
 def test_documents_view_multi_job_post_action_summary(tmp_path):
@@ -890,15 +890,15 @@ def test_documents_view_multi_job_post_action_summary(tmp_path):
     DocumentsView.update_job(view, job1)
     assert view._completed_outputs == [out1]
     assert view.open_file_btn.configure.called
-    assert view.open_file_btn.configure.call_args.kwargs["text"] == "📄  Open Output File"
+    assert view.open_file_btn.configure.call_args.kwargs["text"] == "▤  Open Output File"
     assert view.open_file_btn.configure.call_args.kwargs["state"] == "normal"
-    assert view.open_dir_btn.configure.call_args.kwargs["text"] == "📁  Open Folder"
+    assert view.open_dir_btn.configure.call_args.kwargs["text"] == "▣  Open Folder"
 
     # 2. Complete job 2: multi-output batch summary
     DocumentsView.update_job(view, job2)
     assert len(view._completed_outputs) == 2
-    assert view.open_file_btn.configure.call_args.kwargs["text"] == "📄  Open All Outputs (2)"
-    assert view.open_dir_btn.configure.call_args.kwargs["text"] == "📁  Open Output Folders"
+    assert view.open_file_btn.configure.call_args.kwargs["text"] == "▤  Open All Outputs (2)"
+    assert view.open_dir_btn.configure.call_args.kwargs["text"] == "▣  Open Output Folders"
     assert view.review_btn.configure.call_args.kwargs["text"] == "⚠  Review Log"
     assert view.review_btn.configure.call_args.kwargs["state"] == "normal"
 

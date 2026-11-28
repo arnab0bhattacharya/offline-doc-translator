@@ -1,13 +1,17 @@
 """
 gui/dnd_helper.py
 =================
-Windows ctypes and cross-platform drag-and-drop integration for CustomTkinter/Tkinter.
-Enables receiving dropped files without external C extensions or binary wheels.
+Cross-platform drag-and-drop integration for CustomTkinter/Tkinter.
+Uses tkinterdnd2 across Linux (XDND) and Windows (OLE), with a native
+Windows ctypes WM_DROPFILES fallback when tkinterdnd2 is unavailable.
 """
 
 import ctypes
 import sys
+import urllib.parse
 from collections.abc import Callable
+
+import customtkinter as ctk
 
 WM_DROPFILES = 0x0233
 GWLP_WNDPROC = -4
@@ -23,6 +27,132 @@ def is_point_in_widget(widget, screen_x: int, screen_y: int) -> bool:
         w = widget.winfo_width()
         h = widget.winfo_height()
         return (rx <= screen_x <= rx + w) and (ry <= screen_y <= ry + h)
+    except Exception:
+        return False
+
+
+def _normalize_dropped_path(raw_path: str) -> str:
+    """Normalizes raw TkDnD file paths and file:// URIs on Linux/Windows."""
+    path = raw_path.strip().strip("{}")
+    if path.startswith("file://"):
+        parsed = urllib.parse.urlparse(path)
+        path = urllib.parse.unquote(parsed.path)
+        # On Windows file:///C:/foo gives /C:/foo
+        if sys.platform == "win32" and len(path) >= 3 and path[0] == "/" and path[2] == ":":
+            path = path[1:]
+    return path
+
+
+def parse_tkdnd_drop_data(widget, raw_data: str) -> list[str]:
+    """Parses <<Drop>> event.data across Linux and Windows, handling spaces and file:// URIs."""
+    if not raw_data:
+        return []
+    raw_items: list[str]
+    try:
+        if widget is not None and hasattr(widget, "tk") and hasattr(widget.tk, "splitlist"):
+            raw_items = list(widget.tk.splitlist(raw_data))
+        else:
+            raw_items = _split_tcl_brace_list(raw_data)
+    except Exception:
+        raw_items = _split_tcl_brace_list(raw_data)
+
+    cleaned: list[str] = []
+    for item in raw_items:
+        norm = _normalize_dropped_path(str(item))
+        if norm:
+            cleaned.append(norm)
+    return cleaned
+
+
+def _split_tcl_brace_list(raw_data: str) -> list[str]:
+    """Splits a Tcl-style list containing brace-quoted and whitespace-separated items."""
+    items: list[str] = []
+    current: list[str] = []
+    in_braces = False
+    for ch in raw_data:
+        if ch == "{" and not in_braces:
+            if current:
+                token = "".join(current).strip()
+                if token:
+                    items.append(token)
+                current = []
+            in_braces = True
+        elif ch == "}" and in_braces:
+            token = "".join(current)
+            if token:
+                items.append(token)
+            current = []
+            in_braces = False
+        elif ch.isspace() and not in_braces:
+            if current:
+                token = "".join(current).strip()
+                if token:
+                    items.append(token)
+                current = []
+        else:
+            current.append(ch)
+    if current:
+        token = "".join(current).strip()
+        if token:
+            items.append(token)
+    return items
+
+
+def create_dnd_root() -> ctk.CTk:
+    """
+    Creates a CustomTkinter root window with tkinterdnd2 initialized when available.
+    Falls back gracefully to standard ctk.CTk() if tkinterdnd2 cannot load.
+    """
+    try:
+        from tkinterdnd2 import TkinterDnD
+
+        class CTkDnD(ctk.CTk, TkinterDnD.DnDWrapper):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.dnd_available = False
+                try:
+                    self.TkdndVersion = TkinterDnD._require(self)
+                    self.dnd_available = True
+                except Exception:
+                    self.dnd_available = False
+
+        return CTkDnD()
+    except Exception:
+        root = ctk.CTk()
+        root.dnd_available = False
+        return root
+
+
+def register_tkdnd_drop(
+    widget,
+    on_drop_files: Callable[[list[str], int, int], None],
+) -> bool:
+    """
+    Registers a widget as a cross-platform TkDnD file drop target.
+    Returns True if registration succeeded, False otherwise.
+    """
+    if widget is None or not hasattr(widget, "drop_target_register"):
+        return False
+    try:
+        toplevel = widget.winfo_toplevel()
+        if hasattr(toplevel, "dnd_available") and not toplevel.dnd_available:
+            return False
+    except Exception:
+        pass
+
+    try:
+        widget.drop_target_register("DND_Files")
+
+        def _handle_drop(event):
+            raw_data = getattr(event, "data", "")
+            files = parse_tkdnd_drop_data(widget, raw_data)
+            if files:
+                sx = int(getattr(event, "x_root", 0) or 0)
+                sy = int(getattr(event, "y_root", 0) or 0)
+                on_drop_files(files, sx, sy)
+
+        widget.dnd_bind("<<Drop>>", _handle_drop)
+        return True
     except Exception:
         return False
 

@@ -326,6 +326,15 @@ class TestZipExtractionSecurity(unittest.TestCase):
                 BaseFormatHandler.extract_zip(self.dummy_zip, self.extract_dir)
             self.assertIn("Unsafe archive member", str(ctx.exception))
 
+    def test_extract_zip_rejects_backslash_path_traversal_cross_platform(self):
+        fake_info = zipfile.ZipInfo("..\\..\\Windows\\System32\\evil.dll")
+        fake_info.file_size = 50
+
+        with patch.object(zipfile.ZipFile, "infolist", return_value=[fake_info]):
+            with self.assertRaises(zipfile.BadZipFile) as ctx:
+                BaseFormatHandler.extract_zip(self.dummy_zip, self.extract_dir)
+            self.assertIn("Unsafe archive member", str(ctx.exception))
+
     def test_extract_zip_normal_extraction(self):
         BaseFormatHandler.extract_zip(self.dummy_zip, self.extract_dir)
         extracted_file = os.path.join(self.extract_dir, "test.txt")

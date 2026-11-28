@@ -21,18 +21,30 @@ from gui.controllers.translation_controller import TranslationController
 from gui.widgets.job_row import JobRow
 from gui.widgets.staged_file_list import StagedFileList, StagedItem
 
+_CTK_ROOT_HOLDER: list[ctk.CTk] = []
+
+
+def _get_shared_ctk_root() -> ctk.CTk:
+    """Returns a single shared withdrawn CTk root across all test classes in this module."""
+    if not _CTK_ROOT_HOLDER:
+        root = ctk.CTk()
+        root.withdraw()
+        _CTK_ROOT_HOLDER.append(root)
+    return _CTK_ROOT_HOLDER[0]
+
+
+def tearDownModule():
+    if _CTK_ROOT_HOLDER:
+        root = _CTK_ROOT_HOLDER.pop()
+        root.destroy()
+
 
 class TestStagedFileListAndSpecs(unittest.TestCase):
     """Tests for StagedFileList data models, per-file specs, and presets."""
 
     @classmethod
     def setUpClass(cls):
-        cls.root = ctk.CTk()
-        cls.root.withdraw()
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.root.destroy()
+        cls.root = _get_shared_ctk_root()
 
     def setUp(self):
         self.temp_files = []
@@ -126,23 +138,7 @@ class TestJobRowBadges(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        try:
-            cls.root = ctk.CTk()
-            cls.root.withdraw()
-        except Exception:
-            cls.root = None
-
-    @classmethod
-    def tearDownClass(cls):
-        if cls.root:
-            try:
-                cls.root.destroy()
-            except Exception:
-                pass
-
-    def setUp(self):
-        if self.root is None:
-            self.skipTest("Tkinter display/library unavailable in test environment")
+        cls.root = _get_shared_ctk_root()
 
     def test_job_row_badges_mt(self):
         job = TranslationJob(

@@ -1,0 +1,210 @@
+{
+  "suite": "heldout_do_not_edit",
+  "direction": "ja2en",
+  "documents": [
+    {
+      "filename": "qa_audit_protocol_ja.docx",
+      "format": "docx",
+      "numeric_checks": [
+        {
+          "part": "word/document.xml",
+          "unit_index": 1,
+          "kind": "era_date",
+          "era": "Reiwa",
+          "era_year": 5,
+          "western_year": 2023,
+          "month": 11,
+          "day": 15
+        },
+        {
+          "part": "word/document.xml",
+          "unit_index": 1,
+          "kind": "era_date",
+          "era": "Heisei",
+          "era_year": 30,
+          "western_year": 2018,
+          "month": 6,
+          "day": 1
+        },
+        {
+          "part": "word/document.xml",
+          "unit_index": 3,
+          "kind": "scale_jpy",
+          "expected_values": [
+            278000000,
+            9200000
+          ]
+        },
+        {
+          "part": "word/document.xml",
+          "unit_index": 4,
+          "kind": "scalars",
+          "expected_tokens": [
+            "5",
+            "98.0",
+            "045",
+            "777",
+            "0808"
+          ]
+        },
+        {
+          "part": "word/document.xml",
+          "unit_index": 5,
+          "kind": "scale_jpy",
+          "expected_values": [
+            278000000,
+            9200000
+          ]
+        }
+      ],
+      "long_paragraph_checks": [
+        {
+          "part": "word/document.xml",
+          "unit_index": 5,
+          "min_output_chars": 230,
+          "tail_keywords_any": [
+            "board",
+            "approv",
+            "audit",
+            "record",
+            "oblig",
+            "mandat",
+            "report"
+          ]
+        }
+      ],
+      "prohibition_checks": [
+        {
+          "part": "word/document.xml",
+          "unit_index": 2,
+          "expected_negation_any": [
+            "not",
+            "never",
+            "prohibit",
+            "forbid",
+            "strictly",
+            "ban",
+            "do not"
+          ]
+        }
+      ]
+    },
+    {
+      "filename": "product_launch_review_ja.pptx",
+      "format": "pptx",
+      "numeric_checks": [
+        {
+          "part": "ppt/slides/slide1.xml",
+          "unit_index": 0,
+          "kind": "era_date",
+          "era": "Reiwa",
+          "era_year": 8,
+          "western_year": 2026,
+          "month": null,
+          "day": null
+        },
+        {
+          "part": "ppt/slides/slide1.xml",
+          "unit_index": 1,
+          "kind": "scale_jpy",
+          "expected_values": [
+            1830000000,
+            7200000
+          ]
+        },
+        {
+          "part": "ppt/slides/slide1.xml",
+          "unit_index": 1,
+          "kind": "scalars",
+          "expected_tokens": [
+            "112.5"
+          ]
+        },
+        {
+          "part": "ppt/slides/slide1.xml",
+          "unit_index": 2,
+          "kind": "era_date",
+          "era": "Reiwa",
+          "era_year": 7,
+          "western_year": 2025,
+          "month": 10,
+          "day": 1
+        },
+        {
+          "part": "ppt/slides/slide2.xml",
+          "unit_index": 1,
+          "kind": "scale_jpy",
+          "expected_values": [
+            1830000000
+          ]
+        }
+      ],
+      "long_paragraph_checks": [
+        {
+          "part": "ppt/slides/slide2.xml",
+          "unit_index": 1,
+          "min_output_chars": 190,
+          "tail_keywords_any": [
+            "approv",
+            "launch",
+            "ship",
+            "release",
+            "sale",
+            "nationwide",
+            "complet"
+          ]
+        }
+      ],
+      "prohibition_checks": [
+        {
+          "part": "ppt/slides/slide1.xml",
+          "unit_index": 2,
+          "expected_negation_any": [
+            "not",
+            "never",
+            "prohibit",
+            "forbid",
+            "must not",
+            "do not",
+            "strictly"
+          ]
+        }
+      ]
+    },
+    {
+      "filename": "supply_chain_ledger_ja.xlsx",
+      "format": "xlsx",
+      "numeric_checks": [
+        {
+          "part": "xl/worksheets/sheet1.xml",
+          "cell_ref": "A1",
+          "kind": "era_date",
+          "era": "Reiwa",
+          "era_year": 7,
+          "western_year": 2025,
+          "month": null,
+          "day": null
+        },
+        {
+          "part": "xl/worksheets/sheet1.xml",
+          "cell_ref": "A2",
+          "kind": "scale_jpy",
+          "expected_values": [
+            345000000,
+            4800000
+          ]
+        },
+        {
+          "part": "xl/worksheets/sheet1.xml",
+          "cell_ref": "A2",
+          "kind": "scalars",
+          "expected_tokens": [
+            "102.4"
+          ]
+        }
+      ],
+      "long_paragraph_checks": [],
+      "prohibition_checks": []
+    }
+  ]
+}

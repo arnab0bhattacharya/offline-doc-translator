@@ -18,7 +18,15 @@ line-length = 120
 fix = false  # Don't auto-fix on lint — only on explicit `ruff format`
 
 # Files to scan
-include = ["engine/**/*.py", "formats/**/*.py", "gui/**/*.py", "tests/**/*.py", "main.py", "build.py"]
+include = [
+    "engine/**/*.py",
+    "formats/**/*.py",
+    "gui/**/*.py",
+    "tests/**/*.py",
+    "bench/**/*.py",
+    "main.py",
+    "build.py",
+]
 exclude = ["__pycache__", ".venv", "dist", "build", "installer"]
 
 [tool.ruff.lint]
@@ -99,7 +107,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.isort]
-known-first-party = ["engine", "formats", "gui"]
+known-first-party = ["bench", "engine", "formats", "gui"]
 
 [tool.ruff.format]
 quote-style = "double"
@@ -111,7 +119,7 @@ docstring-code-format = true
 # Bandit — Security Scanner
 # ─────────────────────────────────────────────
 [tool.bandit]
-targets = ["engine", "formats", "gui", "main.py"]
+targets = ["engine", "formats", "gui", "bench", "main.py"]
 exclude_dirs = ["tests", "__pycache__", ".venv", "dist", "build"]
 # Skip low-confidence noise that Ruff's S rules already cover better
 skips = [

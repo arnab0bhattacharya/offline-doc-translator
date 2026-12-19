@@ -16,7 +16,10 @@ from collections.abc import Callable
 from typing import Any
 
 from engine.errors import ErrorCode, TranslatorError
+from engine.safety_report import SafetyReport
+from engine.value_verifier import Verdict, VerificationIssue
 from formats.base import XML_TAG_ATTRS, BaseFormatHandler
+from formats.part_inventory import scan_skipped_ooxml_parts
 from formats.xml_utils import parse_xml_safely
 
 
@@ -24,9 +27,10 @@ class PPTXHandler(BaseFormatHandler):
     """Handles translation of PowerPoint presentations (.pptx)."""
 
     def _extract_slide_title(self, xml_str: str) -> str | None:
-        """Heuristically extracts the first non-empty text paragraph (typically the title/heading)."""
-        p_pattern = re.compile(rf"<a:p\b{XML_TAG_ATTRS}>(.*?)</a:p>", re.DOTALL)
-        for p_match in p_pattern.finditer(xml_str):
+        """Heuristically extracts the first non-empty text paragraph (excluding self-closing <a:p/> and <a:fld>)."""
+        cleaned = re.sub(rf"<a:fld\b{XML_TAG_ATTRS}>.*?</a:fld>", "", xml_str, flags=re.DOTALL)
+        p_pattern = re.compile(rf"<a:p\b{XML_TAG_ATTRS}(?<!/)>(.*?)</a:p>", re.DOTALL)
+        for p_match in p_pattern.finditer(cleaned):
             full_text, _ = self.extract_paragraph_text_nodes(p_match.group(1), tag_prefix="a")
             full_text = full_text.strip()
             if full_text and len(full_text) > 2:
@@ -62,6 +66,7 @@ class PPTXHandler(BaseFormatHandler):
         log_cb: Callable[[str], None] | None,
         cancel_event: threading.Event | None = None,
         extra_nsmap: dict[str, str] | None = None,
+        safety_report: SafetyReport | None = None,
     ) -> str:
         # 1. Protect <a:fld> blocks
         fld_pattern = re.compile(rf"<a:fld\b{XML_TAG_ATTRS}>.*?</a:fld>", re.DOTALL)
@@ -120,6 +125,7 @@ class PPTXHandler(BaseFormatHandler):
                         tag_prefix="a",
                         cancel_event=cancel_event,
                         extra_nsmap=extra_nsmap,
+                        safety_report=safety_report,
                     )
 
                     replacement = p_start + new_p_content + p_end if new_p_content is not None else match.group(0)
@@ -159,9 +165,16 @@ class PPTXHandler(BaseFormatHandler):
             raise TranslatorError(ErrorCode.E09, detail="Translation cancelled by user.")
 
         stats = {"total": 0, "translated": 0, "reverted": 0, "skipped": 0}
+        report = SafetyReport(
+            input_path=input_path,
+            output_path=output_path,
+            direction=direction,
+            include_source_text=bool(getattr(self.engine, "include_source_text", False)),
+        )
         work_dir = tempfile.mkdtemp(prefix="trans_pptx_")
 
         try:
+            report.set_skipped_parts(scan_skipped_ooxml_parts(input_path, "pptx", direction))
             if log_cb:
                 log_cb(f"[*] Extracting PowerPoint presentation: {os.path.basename(input_path)}...")
             self.extract_zip(input_path, work_dir, policy=self.policy)
@@ -173,6 +186,8 @@ class PPTXHandler(BaseFormatHandler):
 
             if not os.path.exists(slides_path):
                 self.pack_zip(work_dir, output_path)
+                report.apply_to_stats(stats)
+                stats["report_path"] = report.write_if_needed(output_path)
                 return stats
 
             slide_files = sorted(
@@ -202,8 +217,20 @@ class PPTXHandler(BaseFormatHandler):
                         part_nsmap = {k: v for k, v in root.nsmap.items() if k}
                 except TranslatorError:
                     raise
-                except Exception:
-                    pass
+                except Exception as exc:
+                    if log_cb:
+                        log_cb(f"  [!] XML namespace scan fallback on {filename}: {exc}")
+                    report.record_issue(
+                        VerificationIssue(
+                            code="BACKEND_XML_PARSE_FALLBACK",
+                            severity=Verdict.NEEDS_CHECK,
+                            expected="valid_xml_nsmap",
+                            found="parse_error",
+                            message=f"XML namespace parse fallback occurred on {filename}.",
+                            location=filename,
+                        ),
+                        location=filename,
+                    )
 
                 slide_title = self._extract_slide_title(xml_data)
                 processed_xml = self._process_slide_xml(
@@ -218,6 +245,7 @@ class PPTXHandler(BaseFormatHandler):
                     log_cb=log_cb,
                     cancel_event=cancel_event,
                     extra_nsmap=part_nsmap,
+                    safety_report=report,
                 )
 
                 with open(file_path, "w", encoding="utf-8") as f:
@@ -234,6 +262,8 @@ class PPTXHandler(BaseFormatHandler):
                 log_cb(f"[*] Packing translated PowerPoint into {os.path.basename(output_path)}...")
 
             self.pack_zip(work_dir, output_path)
+            report.apply_to_stats(stats)
+            stats["report_path"] = report.write_if_needed(output_path)
 
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)

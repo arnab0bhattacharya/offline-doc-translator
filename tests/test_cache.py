@@ -174,7 +174,7 @@ class TestEngineCacheIntegration(unittest.TestCase):
 
             def translate(self, text, direction, **kwargs):
                 self.calls += 1
-                return f"[NMT:{text}]", 0.01
+                return "[NMT:This is a test.]", 0.01
 
         backend = MockNMT()
         engine = TranslationEngine(
@@ -200,7 +200,7 @@ class TestEngineCacheIntegration(unittest.TestCase):
                 return True
 
             def translate(self, text, direction, **kwargs):
-                return f"[CUSTOM_NMT: {text}]", 0.01
+                return "[CUSTOM_NMT: This is a test.]", 0.01
 
         custom_cache = CustomMemoryCache()
         engine = TranslationEngine(
@@ -217,7 +217,7 @@ class TestEngineCacheIntegration(unittest.TestCase):
         # 2. Second translation -> served from custom cache
         res2 = engine.translate_chunk("これはテストです。", "ja2en")
         self.assertEqual(res2.source_backend, "cache")
-        self.assertEqual(res2.text, "[CUSTOM_NMT: これはテストです。]")
+        self.assertEqual(res2.text, "[CUSTOM_NMT: This is a test.]")
 
         # 3. Save cache forwards to custom cache save()
         engine.save_cache_atomically()
@@ -488,7 +488,7 @@ class TestEngineEncryptedCacheIntegration(unittest.TestCase):
 
             def translate(self, text, direction, **kwargs):
                 self.calls += 1
-                return f"[NMT:{text}]", 0.01
+                return "[NMT:This is a test.]", 0.01
 
         with tempfile.TemporaryDirectory() as td:
             cache_file = os.path.join(td, "engine_cache.enc")

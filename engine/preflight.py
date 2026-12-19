@@ -109,11 +109,21 @@ def run_preflight(
     if input_path is not None:
         if not os.path.exists(input_path):
             raise TranslatorError(ErrorCode.E04, detail=f"Input file not found at: {input_path}")
-        valid_exts = {".pptx", ".xlsx", ".docx", ".pdf"}
+        from formats.registry import DISABLED_EXTENSIONS, ENABLED_EXTENSIONS
+
         ext = os.path.splitext(input_path)[1].lower()
-        if ext not in valid_exts:
+        if ext in DISABLED_EXTENSIONS:
             raise TranslatorError(
-                ErrorCode.E04, detail=f"Unsupported format '{ext}'. Supported: {', '.join(sorted(valid_exts))}"
+                ErrorCode.E04,
+                detail=(
+                    f"Format '{ext}' is currently disabled until full layout/OCR support is ready. "
+                    f"Enabled formats: {', '.join(sorted(ENABLED_EXTENSIONS))}"
+                ),
+            )
+        if ext not in ENABLED_EXTENSIONS:
+            raise TranslatorError(
+                ErrorCode.E04,
+                detail=f"Unsupported format '{ext}'. Supported: {', '.join(sorted(ENABLED_EXTENSIONS))}",
             )
 
     if output_path is not None and os.path.exists(output_path):

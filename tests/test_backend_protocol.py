@@ -43,7 +43,7 @@ class MockCustomBackend:
         self.call_history.append((text, direction, placeholder_map, context))
         if log_cb:
             log_cb(f"MockCustomBackend translated: {text}")
-        return f"[CUSTOM: {text}]", 0.05
+        return "[CUSTOM: Translated text]", 0.05
 
 
 class IncompleteBackend:
@@ -159,7 +159,7 @@ class TestEnginePolymorphicDispatch(unittest.TestCase):
         self.assertTrue(res.was_translated)
         self.assertFalse(res.was_reverted)
         self.assertEqual(res.source_backend, "custom_mock")
-        self.assertEqual(res.text, "[CUSTOM: これはテストです。]")
+        self.assertEqual(res.text, "[CUSTOM: Translated text]")
         self.assertEqual(len(custom.call_history), 1)
 
     def test_translate_chunk_unready_mt_raises_error(self):

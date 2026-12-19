@@ -18,46 +18,81 @@ from typing import Any
 
 from engine.core import (
     TranslationResult,
+    contains_japanese,
+    contains_latin,
     hash_text,
     should_translate,
     unescape_xml,
 )
 from engine.errors import ErrorCode, TranslatorError
+from engine.safety_report import SafetyReport
+from engine.value_verifier import Verdict, VerificationIssue
 from formats.base import XML_TAG_ATTRS, BaseFormatHandler
+from formats.part_inventory import scan_skipped_ooxml_parts
 from formats.xml_utils import create_inline_str_cell_dom, parse_xml_safely
+
+_FORMULA_TAG_RE = re.compile(r"<f(?:\s|>|/)")
 
 
 class XLSXHandler(BaseFormatHandler):
     """Handles translation of Excel workbooks (.xlsx)."""
 
-    def _parse_shared_strings(self, shared_strings_path: str) -> list[str]:
-        """Loads all strings from xl/sharedStrings.xml into a 0-indexed list using lxml DOM."""
+    def _parse_shared_strings_with_meta(self, shared_strings_path: str) -> tuple[list[str], dict[int, int], bool]:
+        """
+        Loads shared strings excluding <rPh> phonetic furigana nodes.
+        Returns (strings, rich_style_counts_by_idx, used_regex_fallback).
+        """
         if not os.path.exists(shared_strings_path):
-            return []
+            return [], {}, False
 
         self.validate_xml_part_size(shared_strings_path)
         with open(shared_strings_path, encoding="utf-8") as f:
             xml_data = f.read()
 
-        # Primary path: lxml secure DOM parsing (handles plain <t> and rich text <r><t>)
+        # Primary path: lxml secure DOM parsing (excludes <rPh> phonetic ruby tags)
         try:
             root, _ = parse_xml_safely(xml_data)
-            strings = []
-            for si in root.xpath(".//*[local-name()='si']"):
-                t_nodes = si.xpath(".//*[local-name()='t']")
+            strings: list[str] = []
+            rich_styles: dict[int, int] = {}
+            for idx, si in enumerate(root.xpath(".//*[local-name()='si']")):
+                t_nodes = si.xpath(".//*[local-name()='t' and not(ancestor::*[local-name()='rPh'])]")
                 full_text = "".join(t.text or "" for t in t_nodes)
                 strings.append(full_text)
-            return strings
+                r_nodes = si.xpath("./*[local-name()='r']")
+                if len(r_nodes) > 1:
+                    sigs: set[str] = set()
+                    for r_el in r_nodes:
+                        r_txt = "".join(t.text or "" for t in r_el.xpath("./*[local-name()='t']"))
+                        if not r_txt:
+                            continue
+                        rpr = r_el.xpath("./*[local-name()='rPr']")
+                        if rpr:
+                            b = int(bool(rpr[0].xpath("./*[local-name()='b']")))
+                            it = int(bool(rpr[0].xpath("./*[local-name()='i']")))
+                            clr_nodes = rpr[0].xpath("./*[local-name()='color']")
+                            clr = clr_nodes[0].get("rgb") or clr_nodes[0].get("theme") or "" if clr_nodes else ""
+                            sigs.add(f"b={b},i={it},c={clr}")
+                        else:
+                            sigs.add("plain")
+                    if len(sigs) > 1:
+                        rich_styles[idx] = len(sigs)
+            return strings, rich_styles, False
         except Exception:
-            # Fallback path: regex parsing
+            # Fallback path: regex parsing (still excludes <rPh>...</rPh>)
             si_pattern = re.compile(rf"<si\b{XML_TAG_ATTRS}>(.*?)</si>", re.DOTALL)
+            rph_pattern = re.compile(rf"<rPh\b{XML_TAG_ATTRS}>.*?</rPh>", re.DOTALL)
             t_pattern = re.compile(rf"<t\b{XML_TAG_ATTRS}>(.*?)</t>", re.DOTALL)
             strings = []
             for si_match in si_pattern.finditer(xml_data):
-                si_content = si_match.group(1)
+                si_content = rph_pattern.sub("", si_match.group(1))
                 t_pieces = t_pattern.findall(si_content)
                 strings.append(unescape_xml("".join(t_pieces)))
-            return strings
+            return strings, {}, True
+
+    def _parse_shared_strings(self, shared_strings_path: str) -> list[str]:
+        """Loads all strings from xl/sharedStrings.xml into a 0-indexed list using lxml DOM."""
+        strings, _, _ = self._parse_shared_strings_with_meta(shared_strings_path)
+        return strings
 
     def _count_translatable_cells(self, sheets_dir: str, shared_strings: list[str], direction: str) -> int:
         """Fast pre-scan to calculate the exact total number of translatable text cells."""
@@ -75,7 +110,7 @@ class XLSXHandler(BaseFormatHandler):
             for c_match in cell_pattern.finditer(xml_data):
                 attrs = c_match.group(1)
                 body = c_match.group(2) or ""
-                if "<f" in body:
+                if _FORMULA_TAG_RE.search(body):
                     continue
 
                 t_match = re.search(r't="([a-zA-Z0-9]+)"', attrs)
@@ -104,11 +139,13 @@ class XLSXHandler(BaseFormatHandler):
         shared_strings: list[str],
         direction: str,
         review_log_path: str | None,
-        stats: dict[str, int],
+        stats: dict[str, Any],
         progress_state: dict[str, Any],
         progress_cb: Callable[[int, int, str], None] | None,
         log_cb: Callable[[str], None] | None,
         cancel_event: threading.Event | None = None,
+        rich_style_counts: dict[int, int] | None = None,
+        safety_report: SafetyReport | None = None,
     ) -> str:
         row_pattern = re.compile(rf"(<row\b{XML_TAG_ATTRS}>)(.*?)(</row>)", re.DOTALL)
         cell_pattern = re.compile(rf"<c(\b{XML_TAG_ATTRS}?)(?:>(.*?)</c>|/>)", re.DOTALL)
@@ -138,9 +175,10 @@ class XLSXHandler(BaseFormatHandler):
                 s_match = re.search(r's="(\d+)"', attrs)
                 style_attr = f' s="{s_match.group(1)}"' if s_match else ""
 
-                has_formula = "<f" in body
+                has_formula = bool(_FORMULA_TAG_RE.search(body))
                 cell_text = ""
                 is_text_cell = False
+                shared_idx: int | None = None
 
                 if not has_formula:
                     if cell_type == "s":
@@ -150,13 +188,15 @@ class XLSXHandler(BaseFormatHandler):
                             if 0 <= s_idx < len(shared_strings):
                                 cell_text = shared_strings[s_idx]
                                 is_text_cell = True
+                                shared_idx = s_idx
                     elif cell_type == "inlineStr":
                         t_matches = re.findall(rf"<t\b{XML_TAG_ATTRS}>(.*?)</t>", body, re.DOTALL)
                         cell_text = unescape_xml("".join(t_matches))
                         is_text_cell = True
 
+                # Exclude cell coordinates (e.g. "B4:") so identical repeated rows share cache entries
                 if is_text_cell and cell_text.strip():
-                    row_texts.append(f"{cell_ref}: {cell_text.strip()}")
+                    row_texts.append(cell_text.strip())
 
                 cells_data.append(
                     {
@@ -168,6 +208,7 @@ class XLSXHandler(BaseFormatHandler):
                         "style_attr": style_attr,
                         "text": cell_text,
                         "is_text": is_text_cell,
+                        "shared_idx": shared_idx,
                     }
                 )
 
@@ -224,8 +265,25 @@ class XLSXHandler(BaseFormatHandler):
                         if cancel_event and cancel_event.is_set():
                             raise TranslatorError(ErrorCode.E09, detail="Translation cancelled by user.")
 
+                        res_issues = getattr(result, "issues", None) or []
+                        if safety_report is not None and res_issues:
+                            for issue in res_issues:
+                                safety_report.record_issue(
+                                    issue,
+                                    location=f"{sheet_name}!{cell['ref']}",
+                                    chunk_id=chunk_id,
+                                    source_text=raw_text,
+                                )
+
                         if result.was_translated:
                             stats["translated"] += 1
+                            s_idx = cell.get("shared_idx")
+                            if rich_style_counts and s_idx is not None and s_idx in rich_style_counts:
+                                stats["formatting_flattened"] = stats.get("formatting_flattened", 0) + 1
+                                if safety_report is not None:
+                                    safety_report.record_formatting_flattened(
+                                        f"{sheet_name}!{cell['ref']}", rich_style_counts[s_idx]
+                                    )
                             new_cell_xml = create_inline_str_cell_dom(
                                 ref=cell["ref"],
                                 style_attr=cell["style_attr"],
@@ -238,6 +296,22 @@ class XLSXHandler(BaseFormatHandler):
                             stats["reverted"] += 1
                     else:
                         stats["skipped"] += 1
+                        if direction == "en2ja" and contains_latin(raw_text) and contains_japanese(raw_text):
+                            stats["mixed_skipped"] = stats.get("mixed_skipped", 0) + 1
+                            if safety_report is not None:
+                                safety_report.record_issue(
+                                    VerificationIssue(
+                                        code="MIXED_LANG_SKIPPED",
+                                        severity=Verdict.NEEDS_CHECK,
+                                        expected="translated_mixed_text",
+                                        found="skipped_mixed_en_ja",
+                                        message="Mixed English+Japanese cell skipped in en2ja mode.",
+                                        location=f"{sheet_name}!{cell['ref']}",
+                                    ),
+                                    location=f"{sheet_name}!{cell['ref']}",
+                                    chunk_id=f"{cell['ref']}_{hash_text(raw_text)[:6]}",
+                                    source_text=raw_text,
+                                )
 
                 new_row_content += cell["full_match"]
                 last_idx = cell["end"]
@@ -261,10 +335,17 @@ class XLSXHandler(BaseFormatHandler):
         if cancel_event and cancel_event.is_set():
             raise TranslatorError(ErrorCode.E09, detail="Translation cancelled by user.")
 
-        stats = {"total": 0, "translated": 0, "reverted": 0, "skipped": 0}
+        stats: dict[str, Any] = {"total": 0, "translated": 0, "reverted": 0, "skipped": 0}
+        report = SafetyReport(
+            input_path=input_path,
+            output_path=output_path,
+            direction=direction,
+            include_source_text=bool(getattr(self.engine, "include_source_text", False)),
+        )
         work_dir = tempfile.mkdtemp(prefix="trans_xlsx_")
 
         try:
+            report.set_skipped_parts(scan_skipped_ooxml_parts(input_path, "xlsx", direction))
             if log_cb:
                 log_cb(f"[*] Extracting Excel archive: {os.path.basename(input_path)}...")
             self.extract_zip(input_path, work_dir, policy=self.policy)
@@ -273,13 +354,29 @@ class XLSXHandler(BaseFormatHandler):
                 raise TranslatorError(ErrorCode.E09, detail="Translation cancelled by user.")
 
             shared_strings_file = os.path.join(work_dir, "xl", "sharedStrings.xml")
-            shared_strings = self._parse_shared_strings(shared_strings_file)
+            shared_strings, rich_style_counts, used_ss_fallback = self._parse_shared_strings_with_meta(
+                shared_strings_file
+            )
+            if used_ss_fallback:
+                report.record_issue(
+                    VerificationIssue(
+                        code="BACKEND_XML_PARSE_FALLBACK",
+                        severity=Verdict.NEEDS_CHECK,
+                        expected="lxml_dom_parse",
+                        found="regex_fallback",
+                        message="sharedStrings.xml fell back from lxml DOM to regex parsing.",
+                        location="xl/sharedStrings.xml",
+                    ),
+                    location="xl/sharedStrings.xml",
+                )
             if log_cb:
                 log_cb(f"[*] Loaded {len(shared_strings)} shared string entries.")
 
             sheets_dir = os.path.join(work_dir, "xl", "worksheets")
             if not os.path.exists(sheets_dir):
                 self.pack_zip(work_dir, output_path)
+                report.apply_to_stats(stats)
+                stats["report_path"] = report.write_if_needed(output_path)
                 return stats
 
             sheet_files = sorted([f for f in os.listdir(sheets_dir) if f.startswith("sheet") and f.endswith(".xml")])
@@ -310,8 +407,20 @@ class XLSXHandler(BaseFormatHandler):
                     parse_xml_safely(xml_data)
                 except TranslatorError:
                     raise
-                except Exception:
-                    pass
+                except Exception as exc:
+                    if log_cb:
+                        log_cb(f"  [!] XML safety scan error on {filename}: {exc}")
+                    report.record_issue(
+                        VerificationIssue(
+                            code="BACKEND_XML_PARSE_FALLBACK",
+                            severity=Verdict.NEEDS_CHECK,
+                            expected="valid_xml",
+                            found="parse_error",
+                            message=f"XML safety parse fallback occurred on {filename}.",
+                            location=filename,
+                        ),
+                        location=filename,
+                    )
 
                 processed_xml = self._process_sheet_xml(
                     sheet_xml=xml_data,
@@ -324,6 +433,8 @@ class XLSXHandler(BaseFormatHandler):
                     progress_cb=progress_cb,
                     log_cb=log_cb,
                     cancel_event=cancel_event,
+                    rich_style_counts=rich_style_counts,
+                    safety_report=report,
                 )
 
                 with open(sheet_path, "w", encoding="utf-8") as f:
@@ -340,6 +451,8 @@ class XLSXHandler(BaseFormatHandler):
                 log_cb(f"[*] Packing translated Excel workbook into {os.path.basename(output_path)}...")
 
             self.pack_zip(work_dir, output_path)
+            report.apply_to_stats(stats)
+            stats["report_path"] = report.write_if_needed(output_path)
 
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)

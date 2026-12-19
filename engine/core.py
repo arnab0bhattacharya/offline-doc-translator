@@ -16,7 +16,7 @@ import re
 import time
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
@@ -27,6 +27,11 @@ from .backend_base import TranslationBackend
 from .cache import CACHE_TTL_DAYS, CachePolicy, EncryptedFileCache, JSONFileCache, NullCache, TranslationCache
 from .errors import ErrorCode, TranslatorError
 from .logging import TranslationLogger, get_logger
+from .value_verifier import (
+    Verdict,
+    VerificationIssue,
+    verify_translation_values,
+)
 
 # Supported translation directions
 DIRECTIONS = ("ja2en", "en2ja")
@@ -42,6 +47,9 @@ class TranslationResult:
     was_reverted: bool
     elapsed: float = 0.0
     source_backend: str = ""  # "nmt", "llm", "cache"
+    verdict: Verdict = Verdict.VERIFIED_OK
+    issues: list[VerificationIssue] = field(default_factory=list)
+    truncated: bool = False
 
     def __iter__(self):
         """Supports backward-compatible unpacking: (text, was_translated, was_reverted) = result."""
@@ -65,13 +73,18 @@ class TranslationMode(str, Enum):
 
 
 def contains_japanese(text: str) -> bool:
-    """Detects Hiragana, Katakana, and CJK unified ideographs."""
-    return bool(re.search(r"[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FAF]", text))
+    """Detects Hiragana, Katakana (incl. half-width), iteration marks, CJK ideographs (incl. Ext A/B), and era ligatures."""
+    return bool(
+        re.search(
+            r"[\u3005-\u3007\u3040-\u309F\u30A0-\u30FF\u32FF\u337B-\u337E\u3400-\u4DBF\u4E00-\u9FFF\uFF66-\uFF9F\U00020000-\U0002EBEF]",
+            text,
+        )
+    )
 
 
 def contains_latin(text: str) -> bool:
-    """Detects 2+ consecutive alphabetic characters on a word boundary."""
-    return bool(re.search(r"\b[a-zA-Z]{2,}\b", text))
+    """Detects 2+ consecutive ASCII or full-width Latin letters (even adjacent to CJK)."""
+    return bool(re.search(r"[A-Za-z\uFF21-\uFF3A\uFF41-\uFF5A]{2,}", text))
 
 
 def should_translate(text: str, direction: str) -> bool:
@@ -95,7 +108,13 @@ def mask_numbers(text: str) -> tuple[str, dict[str, str]]:
     Uses a single-pass regex replacement to guarantee placeholders are never recursively nested.
     Identical numbers in the same string share the same placeholder to preserve structure.
     """
-    pattern = re.compile(r"(\d+(?:\.\d+)?(?:[,\s]*[+\-xX*/%][\s]*\d+(?:\.\d+)?)*%?)")
+    pattern = re.compile(
+        r"((?:(?<![A-Za-z0-9])[+\-−－])?"
+        r"(?:[0-9０-９]{1,3}(?:[,，][0-9０-９]{3})+|[0-9０-９]+)"
+        r"(?:[.．][0-9０-９]+)?"
+        r"(?:[%％])?"
+        r"(?:[,\s]*[+\-xX*/%][\s]*[0-9０-９]+(?:[.．][0-9０-９]+)?[%％]?)*)"
+    )
     number_map: dict[str, str] = {}
     val_to_placeholder: dict[str, str] = {}
     placeholder_counter = 0
@@ -187,34 +206,14 @@ def extract_numeric_tokens(text: str) -> list[str]:
     return cleaned
 
 
-def verify_nmt_numbers(source_text: str, target_text: str) -> tuple[bool, list[str]]:
+def verify_nmt_numbers(source_text: str, target_text: str, direction: str = "ja2en") -> tuple[bool, list[str]]:
     """
-    Checks that numbers present in the source text appear in the target text.
-    Accounts for localized month names (e.g. '10月' -> 'October').
-    Returns (all_present: bool, missing_numbers: list[str]).
+    Value-based numeric verification wrapper keeping backward-compatible (ok, missing) tuple return.
+    Delegates to engine.value_verifier.verify_translation_values so compound scales, kanji numerals,
+    eras, structured dates, signs, currencies, and units are compared by value instead of digits.
     """
-    src_nums = extract_numeric_tokens(source_text)
-    if not src_nums:
-        return True, []
-
-    target_lower = target_text.lower()
-    tgt_nums = extract_numeric_tokens(target_text)
-    tgt_counter = Counter(tgt_nums)
-
-    missing = []
-    for num in src_nums:
-        if tgt_counter.get(num, 0) > 0:
-            tgt_counter[num] -= 1
-            continue
-
-        if num in _MONTH_NAMES_EN:
-            month_word = _MONTH_NAMES_EN[num]
-            if month_word in target_lower or month_word[:3] in target_lower:
-                continue
-
-        missing.append(num)
-
-    return len(missing) == 0, missing
+    report = verify_translation_values(source_text, target_text, direction=direction)
+    return report.passed, report.missing
 
 
 def unmask_numbers(text: str, number_map: dict[str, str]) -> str:
@@ -316,9 +315,23 @@ def build_prompts(
     return prompt_1, prompt_2
 
 
+def strip_thinking_tags(response: str) -> tuple[str, bool]:
+    """
+    Removes complete <think>...</think> reasoning blocks.
+    Returns (cleaned_text, had_unclosed_think_tag).
+    """
+    cleaned = re.sub(r"<think>.*?</think>", "", response, flags=re.DOTALL | re.IGNORECASE)
+    if re.search(r"<think\b", cleaned, flags=re.IGNORECASE):
+        return "", True
+    return cleaned.strip(), False
+
+
 def clean_llm_response(response: str) -> str:
-    """Strips possible hallucinated wrapper tags (like <target>...</target> or markdown fences)."""
-    text = response.strip()
+    """Strips thinking blocks and wrapper tags (like <target>...</target> or markdown fences)."""
+    stripped, unclosed = strip_thinking_tags(response.strip())
+    if unclosed:
+        return ""
+    text = stripped
     if text.startswith("```") and text.endswith("```"):
         lines = text.splitlines()
         if len(lines) >= 3:
@@ -639,12 +652,18 @@ class TranslationEngine:
         original_text: str,
         key: str,
         include_source_text: bool | None = None,
+        reason_code: str = "",
+        severity: str = "",
+        expected: str = "",
+        found: str = "",
+        detail: str = "",
     ) -> None:
-        """Logs translation failures to audit log. Source text omitted by default for privacy."""
+        """Logs translation failures/warnings to audit log. Source text omitted by default for privacy."""
         if not review_log_path:
             return
 
-        if key in self.logged_failed_keys:
+        dedup_key = f"{key}:{reason_code}" if reason_code else key
+        if dedup_key in self.logged_failed_keys:
             try:
                 with open(review_log_path, "a", encoding="utf-8") as f:
                     f.write(f"  [Additional occurrence in {location_id}]\n")
@@ -652,7 +671,7 @@ class TranslationEngine:
                 pass
             return
 
-        self.logged_failed_keys.add(key)
+        self.logged_failed_keys.add(dedup_key)
         text_length = len(original_text)
         text_hash = hashlib.sha256(original_text.encode("utf-8")).hexdigest()[:16]
 
@@ -660,17 +679,158 @@ class TranslationEngine:
             include_source_text if include_source_text is not None else getattr(self, "include_source_text", False)
         )
 
+        # Strip Japanese from ASCII diagnostic fields when privacy default is active
+        safe_reason = reason_code or "TRANSLATION_FAILED"
+        if not should_include:
+            if expected and contains_japanese(expected):
+                expected = "(redacted)"
+            if found and contains_japanese(found):
+                found = "(redacted)"
+            if detail and contains_japanese(detail):
+                detail = "(redacted)"
+
         try:
             with open(review_log_path, "a", encoding="utf-8") as f:
                 f.write(
                     f"Location: {location_id} | Chunk ID: {chunk_id}\n"
                     f"Text Length: {text_length} chars | SHA-256: {text_hash}\n"
+                    f"Reason: {safe_reason}" + (f" [{severity}]" if severity else "") + "\n"
                 )
+                if expected or found:
+                    f.write(f"Expected: {expected or '(n/a)'} | Found: {found or '(n/a)'}\n")
+                if detail:
+                    f.write(f"Detail: {detail}\n")
                 if should_include:
                     f.write(f"Original Text: {original_text}\n")
                 f.write(f"{'-' * 50}\n")
         except Exception:
             pass
+
+    def _audit_translated_output(
+        self,
+        source_text: str,
+        target_text: str,
+        direction: str,
+        location_id: str,
+        backend_meta: dict[str, Any] | None = None,
+        extra_issues: list[VerificationIssue] | None = None,
+    ) -> tuple[Verdict, list[VerificationIssue], bool]:
+        """Runs truncation, placeholder leak, residual-Japanese, and semantic value checks."""
+        meta = backend_meta or {}
+        issues: list[VerificationIssue] = list(extra_issues or [])
+        truncated = False
+
+        if meta.get("output_truncated"):
+            truncated = True
+            issues.append(
+                VerificationIssue(
+                    code="OUTPUT_TRUNCATED",
+                    severity=Verdict.DEFINITE_MISMATCH,
+                    expected="complete_output",
+                    found="truncated_at_token_limit",
+                    message="Model output hit the maximum length limit and was cut off.",
+                    location=location_id,
+                )
+            )
+        if meta.get("input_truncated"):
+            truncated = True
+            issues.append(
+                VerificationIssue(
+                    code="INPUT_TRUNCATED",
+                    severity=Verdict.DEFINITE_MISMATCH,
+                    expected="complete_input",
+                    found="input_exceeded_token_limit",
+                    message="Input text exceeded the model input token limit.",
+                    location=location_id,
+                )
+            )
+        if meta.get("line_split_mismatch"):
+            truncated = True
+            issues.append(
+                VerificationIssue(
+                    code="LINE_SPLIT_MISMATCH",
+                    severity=Verdict.DEFINITE_MISMATCH,
+                    expected="matching_line_count",
+                    found="mismatched_line_count",
+                    message="Multi-line translation returned a different number of lines than input.",
+                    location=location_id,
+                )
+            )
+
+        if PLACEHOLDER_PATTERN.search(target_text):
+            issues.append(
+                VerificationIssue(
+                    code="UNRESOLVED_PLACEHOLDER",
+                    severity=Verdict.DEFINITE_MISMATCH,
+                    expected="no_placeholders",
+                    found="placeholder_token",
+                    message="Internal placeholder token leaked into translated output.",
+                    location=location_id,
+                )
+            )
+
+        if direction == "ja2en":
+            check_target = target_text
+            for tgt_term in (self.glossary or {}).values():
+                if tgt_term and contains_japanese(tgt_term):
+                    check_target = check_target.replace(tgt_term, "")
+            if contains_japanese(check_target):
+                issues.append(
+                    VerificationIssue(
+                        code="UNTRANSLATED_TEXT",
+                        severity=Verdict.DEFINITE_MISMATCH,
+                        expected="english_text",
+                        found="contains_japanese_script",
+                        message="Untranslated Japanese characters remained in English output.",
+                        location=location_id,
+                    )
+                )
+
+        val_report = verify_translation_values(source_text, target_text, direction=direction)
+        issues.extend(
+            VerificationIssue(
+                code=vi.code,
+                severity=vi.severity,
+                expected=vi.expected,
+                found=vi.found,
+                message=vi.message,
+                location=location_id,
+            )
+            for vi in val_report.issues
+        )
+
+        if any(i.severity == Verdict.DEFINITE_MISMATCH for i in issues):
+            verdict = Verdict.DEFINITE_MISMATCH
+        elif any(i.severity == Verdict.NEEDS_CHECK for i in issues):
+            verdict = Verdict.NEEDS_CHECK
+        else:
+            verdict = Verdict.VERIFIED_OK
+        return verdict, issues, truncated
+
+    def _log_verification_issues(
+        self,
+        review_log_path: str | None,
+        location_id: str,
+        chunk_id: str,
+        source_text: str,
+        key: str,
+        issues: list[VerificationIssue],
+    ) -> None:
+        if not review_log_path or not issues:
+            return
+        primary = next((i for i in issues if i.severity == Verdict.DEFINITE_MISMATCH), issues[0])
+        self.log_needs_review(
+            review_log_path,
+            location_id,
+            chunk_id,
+            source_text,
+            key,
+            reason_code=primary.code,
+            severity=primary.severity.value,
+            expected=primary.expected,
+            found=primary.found,
+            detail="; ".join(i.message for i in issues[:3]),
+        )
 
     def _get_term_translation(self, term: str, direction: str, backend: TranslationBackend) -> str:
         """Retrieves or queries the default isolated translation of a glossary term."""
@@ -704,8 +864,22 @@ class TranslationEngine:
         Enforces user glossary rules on clean NMT output using dynamic pivot alignment.
         Replaces the default machine-translated term with the approved glossary term.
         """
+        text_out, _ = self._apply_post_translation_glossary_with_issues(
+            translated_text, source_text, direction, backend
+        )
+        return text_out
+
+    def _apply_post_translation_glossary_with_issues(
+        self,
+        translated_text: str,
+        source_text: str,
+        direction: str,
+        backend: TranslationBackend,
+    ) -> tuple[str, list[VerificationIssue]]:
+        """Applies glossary substitutions and returns any lookup/application issues."""
+        issues: list[VerificationIssue] = []
         if not self.glossary:
-            return translated_text
+            return translated_text, issues
 
         matching_terms = [(src, tgt) for src, tgt in self.glossary.items() if src and tgt and src in source_text]
         matching_terms.sort(key=lambda pair: len(pair[0]), reverse=True)
@@ -719,16 +893,38 @@ class TranslationEngine:
                     continue
 
             default_trans = self._get_term_translation(src_term, direction, backend)
-            if not default_trans or default_trans.lower() == tgt_term.lower():
+            if not default_trans:
+                issues.append(
+                    VerificationIssue(
+                        code="GLOSSARY_LOOKUP_FAILED",
+                        severity=Verdict.NEEDS_CHECK,
+                        expected="glossary_term_applied",
+                        found="lookup_empty",
+                        message="Glossary term lookup returned empty result.",
+                    )
+                )
+                continue
+            if default_trans.lower() == tgt_term.lower():
                 continue
 
+            before = translated_text
             if direction == "ja2en":
                 pattern = re.compile(rf"\b{re.escape(default_trans)}(?:s|es)?\b", re.IGNORECASE)
                 translated_text = pattern.sub(tgt_term, translated_text)
             else:
                 translated_text = translated_text.replace(default_trans, tgt_term)
+            if translated_text == before:
+                issues.append(
+                    VerificationIssue(
+                        code="GLOSSARY_NOT_APPLIED",
+                        severity=Verdict.NEEDS_CHECK,
+                        expected="glossary_term_applied",
+                        found="default_phrase_not_found",
+                        message="Glossary rule could not locate default model phrase in output.",
+                    )
+                )
 
-        return translated_text
+        return translated_text, issues
 
     def _translate_chunk_nmt(
         self,
@@ -756,25 +952,36 @@ class TranslationEngine:
             cached_trans = dir_cache[key]
 
         if cached_trans is not None:
-            self._record_cache_access(direction, context, key)
-            preview_src = (text[:24] + "..") if len(text) > 26 else text
-            preview_res = (cached_trans[:24] + "..") if len(cached_trans) > 26 else cached_trans
-            if self.logger:
-                self.logger.info(
-                    message=f'"{preview_src}" => "{preview_res}"',
-                    category="cache",
-                    location=location_id,
+            c_verdict, c_issues, c_trunc = self._audit_translated_output(text, cached_trans, direction, location_id)
+            if c_verdict != Verdict.DEFINITE_MISMATCH:
+                self._record_cache_access(direction, context, key)
+                preview_src = (text[:24] + "..") if len(text) > 26 else text
+                preview_res = (cached_trans[:24] + "..") if len(cached_trans) > 26 else cached_trans
+                if self.logger:
+                    self.logger.info(
+                        message=f'"{preview_src}" => "{preview_res}"',
+                        category="cache",
+                        location=location_id,
+                        elapsed=0.0,
+                    )
+                if log_cb:
+                    log_cb(f'  [⚡ Cache] {location_id}: "{preview_src}" => "{preview_res}"')
+                if c_issues and review_log_path:
+                    self._log_verification_issues(review_log_path, location_id, chunk_id, text, key, c_issues)
+                return TranslationResult(
+                    text=cached_trans,
+                    was_translated=True,
+                    was_reverted=False,
                     elapsed=0.0,
+                    source_backend="cache",
+                    verdict=c_verdict,
+                    issues=c_issues,
+                    truncated=c_trunc,
                 )
-            if log_cb:
-                log_cb(f'  [⚡ Cache] {location_id}: "{preview_src}" => "{preview_res}"')
-            return TranslationResult(
-                text=cached_trans,
-                was_translated=True,
-                was_reverted=False,
-                elapsed=0.0,
-                source_backend="cache",
-            )
+            # Evict poisoned pre-fix cache entry and fall through to re-translate
+            self._cache_mgr.delete(key=key, direction=direction, fingerprint=fp, mode=mode_str)
+            if key in dir_cache:
+                del dir_cache[key]
 
         # 2. Check runtime failure tracker
         if key in self.failed_this_run:
@@ -849,31 +1056,81 @@ class TranslationEngine:
 
         if not translated_raw:
             self.failed_this_run.add(key)
+            b_meta = getattr(backend, "last_meta", None) or {}
+            b_err = getattr(backend, "last_error", None) or ""
+            reason = str(
+                b_meta.get("error_code") or ("OUTPUT_TRUNCATED" if b_meta.get("output_truncated") else "EMPTY_OUTPUT")
+            )
+            issue = VerificationIssue(
+                code=reason,
+                severity=Verdict.DEFINITE_MISMATCH,
+                expected="non_empty_translation",
+                found="empty_or_failed",
+                message=b_err or "Backend returned empty output.",
+                location=location_id,
+            )
             if review_log_path:
-                self.log_needs_review(review_log_path, location_id, chunk_id, text, key)
+                self._log_verification_issues(review_log_path, location_id, chunk_id, text, key, [issue])
             return TranslationResult(
                 text=text,
                 was_translated=False,
                 was_reverted=True,
                 source_backend=backend_name,
+                verdict=Verdict.DEFINITE_MISMATCH,
+                issues=[issue],
+                truncated=bool(b_meta.get("output_truncated") or b_meta.get("input_truncated")),
             )
 
-        # 5. Post-translation numeric audit
-        nums_ok, missing_nums = verify_nmt_numbers(text, translated_raw)
-        if not nums_ok:
-            warn_msg = f"NMT numeric check: missing {missing_nums} in '{location_id}'"
+        # 5. Post-translation glossary substitution (run BEFORE final safety verification!)
+        final_trans, glossary_issues = self._apply_post_translation_glossary_with_issues(
+            translated_raw, text, direction, backend
+        )
+
+        # 6. Full value-based, truncation, placeholder & residual-script audit on FINAL text
+        b_meta = getattr(backend, "last_meta", None) or {}
+        verdict, issues, truncated = self._audit_translated_output(
+            text, final_trans, direction, location_id, backend_meta=b_meta, extra_issues=glossary_issues
+        )
+
+        if verdict == Verdict.DEFINITE_MISMATCH:
+            self.failed_this_run.add(key)
+            summary = "; ".join(i.message for i in issues[:3])
             if self.logger:
-                self.logger.warning(message=warn_msg, category="translation", location=location_id)
+                self.logger.warning(
+                    message=f"NMT verification failed in '{location_id}': {summary}",
+                    category="translation",
+                    location=location_id,
+                )
             if log_cb:
-                log_cb(f"  [⚠ Number Audit] {warn_msg}")
+                log_cb(f"  [⚠ Verification Failed] {location_id}: {summary}")
+            self._log_verification_issues(review_log_path, location_id, chunk_id, text, key, issues)
+            return TranslationResult(
+                text=text,
+                was_translated=False,
+                was_reverted=True,
+                elapsed=elapsed,
+                source_backend=backend_name,
+                verdict=verdict,
+                issues=issues,
+                truncated=truncated,
+            )
 
-        # 6. Post-translation glossary substitution
-        final_trans = self._apply_post_translation_glossary(translated_raw, text, direction, backend)
-
-        # 7. Store in cache & return
-        self._cache_mgr.put(key=key, direction=direction, fingerprint=fp, value=final_trans, mode=mode_str)
-        dir_cache[key] = final_trans
-        self._record_cache_access(direction, context, key)
+        if verdict == Verdict.NEEDS_CHECK:
+            summary = "; ".join(i.message for i in issues[:3])
+            if self.logger:
+                self.logger.warning(
+                    message=f"NMT warning in '{location_id}': {summary}",
+                    category="translation",
+                    location=location_id,
+                )
+            if log_cb:
+                log_cb(f"  [⚠ Needs Check] {location_id}: {summary}")
+            self._log_verification_issues(review_log_path, location_id, chunk_id, text, key, issues)
+        else:
+            # 7. Store ONLY verified-clean output in cache
+            self._cache_mgr.put(key=key, direction=direction, fingerprint=fp, value=final_trans, mode=mode_str)
+            dir_cache[key] = final_trans
+            self._record_cache_access(direction, context, key)
 
         preview_res = (final_trans[:30] + "..") if len(final_trans) > 32 else final_trans
         if self.logger:
@@ -882,7 +1139,7 @@ class TranslationEngine:
                 category="translation",
                 location=location_id,
                 elapsed=elapsed,
-                details={"source_backend": backend_name},
+                details={"source_backend": backend_name, "verdict": verdict.value},
             )
         if log_cb:
             tag = "⚡ Machine Translation"
@@ -894,6 +1151,9 @@ class TranslationEngine:
             was_reverted=False,
             elapsed=elapsed,
             source_backend=backend_name,
+            verdict=verdict,
+            issues=issues,
+            truncated=truncated,
         )
 
     def _translate_chunk_llm(
@@ -925,26 +1185,33 @@ class TranslationEngine:
 
         if cached_trans is not None:
             if verify_placeholders(cached_trans, placeholder_map, masked_text):
-                self._record_cache_access(direction, context, key)
                 final_cached = unmask_protected_text(cached_trans, number_map, glossary_map)
-                preview_src = (text[:24] + "..") if len(text) > 26 else text
-                preview_res = (final_cached[:24] + "..") if len(final_cached) > 26 else final_cached
-                if self.logger:
-                    self.logger.info(
-                        message=f'"{preview_src}" => "{preview_res}"',
-                        category="cache",
-                        location=location_id,
+                c_verdict, c_issues, c_trunc = self._audit_translated_output(text, final_cached, direction, location_id)
+                if c_verdict != Verdict.DEFINITE_MISMATCH:
+                    self._record_cache_access(direction, context, key)
+                    preview_src = (text[:24] + "..") if len(text) > 26 else text
+                    preview_res = (final_cached[:24] + "..") if len(final_cached) > 26 else final_cached
+                    if self.logger:
+                        self.logger.info(
+                            message=f'"{preview_src}" => "{preview_res}"',
+                            category="cache",
+                            location=location_id,
+                            elapsed=0.0,
+                        )
+                    if log_cb:
+                        log_cb(f'  [⚡ Cache] {location_id}: "{preview_src}" => "{preview_res}"')
+                    if c_issues and review_log_path:
+                        self._log_verification_issues(review_log_path, location_id, chunk_id, text, key, c_issues)
+                    return TranslationResult(
+                        text=final_cached,
+                        was_translated=True,
+                        was_reverted=False,
                         elapsed=0.0,
+                        source_backend="cache",
+                        verdict=c_verdict,
+                        issues=c_issues,
+                        truncated=c_trunc,
                     )
-                if log_cb:
-                    log_cb(f'  [⚡ Cache] {location_id}: "{preview_src}" => "{preview_res}"')
-                return TranslationResult(
-                    text=final_cached,
-                    was_translated=True,
-                    was_reverted=False,
-                    elapsed=0.0,
-                    source_backend="cache",
-                )
             self._cache_mgr.delete(key=key, direction=direction, fingerprint=fp, mode=mode_str)
             if key in dir_cache:
                 del dir_cache[key]
@@ -1040,15 +1307,82 @@ class TranslationEngine:
                 source_backend=backend_name,
             )
 
-        # 5. Output validation & placeholder verification
+        # 5. Output validation: strip <think>, check placeholders, then semantic audit after unmasking
+        b_meta = getattr(backend, "last_meta", None) or {}
+        b_err = getattr(backend, "last_error", None) or ""
         if translated_masked:
-            if verify_placeholders(translated_masked, placeholder_map, masked_text):
-                self._cache_mgr.put(
-                    key=key, direction=direction, fingerprint=fp, value=translated_masked, mode=mode_str
+            cleaned_masked, unclosed_think = strip_thinking_tags(translated_masked)
+            if unclosed_think or not cleaned_masked:
+                issue = VerificationIssue(
+                    code="MALFORMED_OUTPUT",
+                    severity=Verdict.DEFINITE_MISMATCH,
+                    expected="clean_translation",
+                    found="unclosed_think_tag" if unclosed_think else "empty_after_strip",
+                    message="LLM output contained an unclosed <think> block or was empty after cleanup.",
+                    location=location_id,
                 )
-                dir_cache[key] = translated_masked
-                self._record_cache_access(direction, context, key)
+                self.failed_this_run.add(key)
+                self._log_verification_issues(review_log_path, location_id, chunk_id, text, key, [issue])
+                return TranslationResult(
+                    text=text,
+                    was_translated=False,
+                    was_reverted=True,
+                    elapsed=elapsed,
+                    source_backend=backend_name,
+                    verdict=Verdict.DEFINITE_MISMATCH,
+                    issues=[issue],
+                    truncated=unclosed_think,
+                )
+            translated_masked = cleaned_masked
+
+            if verify_placeholders(translated_masked, placeholder_map, masked_text):
                 final_trans = unmask_protected_text(translated_masked, number_map, glossary_map)
+                verdict, issues, truncated = self._audit_translated_output(
+                    text, final_trans, direction, location_id, backend_meta=b_meta
+                )
+                if verdict == Verdict.DEFINITE_MISMATCH:
+                    self.failed_this_run.add(key)
+                    summary = "; ".join(i.message for i in issues[:3])
+                    if self.logger:
+                        self.logger.warning(
+                            message=f"{backend_name.upper()} semantic verification failed for {location_id}: {summary}",
+                            category="translation",
+                            location=location_id,
+                            elapsed=elapsed,
+                        )
+                    if log_cb:
+                        log_cb(f"  [⚠ Verification Failed] {location_id}: {summary}")
+                    self._log_verification_issues(review_log_path, location_id, chunk_id, text, key, issues)
+                    return TranslationResult(
+                        text=text,
+                        was_translated=False,
+                        was_reverted=True,
+                        elapsed=elapsed,
+                        source_backend=backend_name,
+                        verdict=verdict,
+                        issues=issues,
+                        truncated=truncated,
+                    )
+
+                if verdict == Verdict.NEEDS_CHECK:
+                    summary = "; ".join(i.message for i in issues[:3])
+                    if self.logger:
+                        self.logger.warning(
+                            message=f"{backend_name.upper()} warning for {location_id}: {summary}",
+                            category="translation",
+                            location=location_id,
+                            elapsed=elapsed,
+                        )
+                    if log_cb:
+                        log_cb(f"  [⚠ Needs Check] {location_id}: {summary}")
+                    self._log_verification_issues(review_log_path, location_id, chunk_id, text, key, issues)
+                else:
+                    self._cache_mgr.put(
+                        key=key, direction=direction, fingerprint=fp, value=translated_masked, mode=mode_str
+                    )
+                    dir_cache[key] = translated_masked
+                    self._record_cache_access(direction, context, key)
+
                 preview_res = (final_trans[:30] + "..") if len(final_trans) > 32 else final_trans
                 if self.logger:
                     self.logger.info(
@@ -1056,7 +1390,7 @@ class TranslationEngine:
                         category="translation",
                         location=location_id,
                         elapsed=elapsed,
-                        details={"source_backend": backend_name},
+                        details={"source_backend": backend_name, "verdict": verdict.value},
                     )
                 if log_cb:
                     log_cb(f'  [✓ Done in {elapsed:.1f}s] "{preview_src}" => "{preview_res}"')
@@ -1066,8 +1400,19 @@ class TranslationEngine:
                     was_reverted=False,
                     elapsed=elapsed,
                     source_backend=backend_name,
+                    verdict=verdict,
+                    issues=issues,
+                    truncated=truncated,
                 )
             else:
+                issue = VerificationIssue(
+                    code="PLACEHOLDER_MISMATCH",
+                    severity=Verdict.DEFINITE_MISMATCH,
+                    expected="matching_placeholders",
+                    found="dropped_or_altered_placeholder",
+                    message=f"{backend_name.upper()} output dropped or altered placeholder(s).",
+                    location=location_id,
+                )
                 self.failed_this_run.add(key)
                 if self.logger:
                     self.logger.warning(
@@ -1080,29 +1425,41 @@ class TranslationEngine:
                     log_cb(
                         f"  [⚠ Skipped] {location_id}: {backend_name.upper()} output dropped placeholder(s). Original kept."
                     )
-                if review_log_path:
-                    self.log_needs_review(review_log_path, location_id, chunk_id, text, key)
+                self._log_verification_issues(review_log_path, location_id, chunk_id, text, key, [issue])
                 return TranslationResult(
                     text=text,
                     was_translated=False,
                     was_reverted=True,
                     elapsed=elapsed,
                     source_backend=backend_name,
+                    verdict=Verdict.DEFINITE_MISMATCH,
+                    issues=[issue],
                 )
 
         # 6. Fallback if backend returned None
+        reason_code = str(
+            b_meta.get("error_code")
+            or ("OUTPUT_TRUNCATED" if b_meta.get("output_truncated") else "BACKEND_EMPTY_OUTPUT")
+        )
+        issue = VerificationIssue(
+            code=reason_code,
+            severity=Verdict.DEFINITE_MISMATCH,
+            expected="valid_translation",
+            found="none",
+            message=b_err or "Backend returned no valid translation.",
+            location=location_id,
+        )
         if self.logger:
             self.logger.warning(
-                message=f"Reverting {location_id} to original text & logging.",
+                message=f"Reverting {location_id} to original text & logging ({reason_code}).",
                 category="translation",
                 location=location_id,
                 elapsed=elapsed,
             )
         if log_cb:
-            log_cb(f"  [❌ Fallback] Reverting {location_id} to original text & logging.")
+            log_cb(f"  [❌ Fallback] Reverting {location_id} to original text & logging ({reason_code}).")
         self.failed_this_run.add(key)
-        if review_log_path:
-            self.log_needs_review(review_log_path, location_id, chunk_id, text, key)
+        self._log_verification_issues(review_log_path, location_id, chunk_id, text, key, [issue])
 
         return TranslationResult(
             text=text,
@@ -1110,6 +1467,9 @@ class TranslationEngine:
             was_reverted=True,
             elapsed=elapsed,
             source_backend=backend_name,
+            verdict=Verdict.DEFINITE_MISMATCH,
+            issues=[issue],
+            truncated=bool(b_meta.get("output_truncated")),
         )
 
     def translate_chunk(
@@ -1127,6 +1487,22 @@ class TranslationEngine:
         Returns: TranslationResult(text, was_translated, was_reverted, elapsed, source_backend)
         """
         if not should_translate(text, direction):
+            if direction == "en2ja" and contains_latin(text) and contains_japanese(text):
+                issue = VerificationIssue(
+                    code="MIXED_LANG_SKIPPED",
+                    severity=Verdict.NEEDS_CHECK,
+                    expected="translated_mixed_text",
+                    found="skipped_mixed_en_ja",
+                    message="Mixed English+Japanese paragraph skipped in en2ja mode.",
+                    location=location_id,
+                )
+                return TranslationResult(
+                    text=text,
+                    was_translated=False,
+                    was_reverted=False,
+                    verdict=Verdict.NEEDS_CHECK,
+                    issues=[issue],
+                )
             return TranslationResult(text=text, was_translated=False, was_reverted=False)
 
         if self.mode in (

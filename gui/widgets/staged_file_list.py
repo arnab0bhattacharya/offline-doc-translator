@@ -13,7 +13,7 @@ from typing import Any
 
 import customtkinter as ctk
 
-from formats.registry import SUPPORTED_EXTENSIONS
+from formats.registry import ENABLED_EXTENSIONS
 from gui.theme import PINNED_OLLAMA_MODEL, THEME
 
 
@@ -182,11 +182,10 @@ class StagedFileList(ctk.CTkFrame):
     def browse_files(self) -> None:
         """Opens native file dialog for multi-document selection."""
         file_types = [
-            ("Supported Documents", "*.pptx *.xlsx *.docx *.pdf"),
+            ("Supported Documents", "*.pptx *.xlsx *.docx"),
             ("PowerPoint", "*.pptx"),
             ("Excel", "*.xlsx"),
             ("Word", "*.docx"),
-            ("PDF", "*.pdf"),
             ("All Files", "*.*"),
         ]
         chosen = filedialog.askopenfilenames(title="Select Document(s)", filetypes=file_types)
@@ -203,7 +202,7 @@ class StagedFileList(ctk.CTkFrame):
         for root_dir, _, files in os.walk(folder):
             for file in files:
                 ext = os.path.splitext(file)[1].lower()
-                if ext in SUPPORTED_EXTENSIONS and not file.startswith("~$"):
+                if ext in ENABLED_EXTENSIONS and not file.startswith("~$"):
                     norm = os.path.abspath(os.path.join(root_dir, file))
                     added_paths.append(norm)
 
@@ -212,7 +211,7 @@ class StagedFileList(ctk.CTkFrame):
             if log_cb:
                 log_cb(f"[Folder] Imported {added} documents from {folder}")
         else:
-            messagebox.showinfo("No Supported Files", "No PPTX, XLSX, DOCX, or PDF files found in folder.")
+            messagebox.showinfo("No Supported Files", "No PPTX, XLSX, or DOCX files found in folder.")
 
     def _notify_changed(self) -> None:
         if self.on_files_changed:

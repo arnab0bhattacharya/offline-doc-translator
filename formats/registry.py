@@ -9,7 +9,12 @@ from engine.security_policy import DocumentSecurityPolicy
 from .base import BaseFormatHandler
 
 HANDLER_REGISTRY: dict[str, type[BaseFormatHandler]] = {}
-SUPPORTED_EXTENSIONS: set[str] = {".pptx", ".xlsx", ".docx", ".pdf"}
+# ENABLED_EXTENSIONS are exposed to end users in CLI/GUI/preflight.
+# PDF translation is disabled until full OCR/layout fidelity is ready.
+# SUPPORTED_EXTENSIONS keeps ".pdf" for backwards-compatible unit-level handler lookup.
+ENABLED_EXTENSIONS: set[str] = {".pptx", ".xlsx", ".docx"}
+DISABLED_EXTENSIONS: set[str] = {".pdf"}
+SUPPORTED_EXTENSIONS: set[str] = ENABLED_EXTENSIONS | DISABLED_EXTENSIONS
 
 
 def _ensure_registry_loaded() -> None:

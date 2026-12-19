@@ -174,6 +174,10 @@ class TranslationController:
         total_reverted = sum((j.result or {}).get("reverted", 0) for j in completed)
         total_skipped = sum((j.result or {}).get("skipped", 0) for j in completed)
         total_chunks = sum((j.result or {}).get("total", 0) for j in completed)
+        total_warnings = sum((j.result or {}).get("warnings", 0) for j in completed)
+        total_truncated = sum((j.result or {}).get("truncated", 0) for j in completed)
+        total_flattened = sum((j.result or {}).get("formatting_flattened", 0) for j in completed)
+        total_skipped_parts = sum(len((j.result or {}).get("skipped_parts") or []) for j in completed)
 
         start_times = [j.started_at for j in valid_jobs if j.started_at is not None]
         end_times = [j.completed_at for j in valid_jobs if j.completed_at is not None]
@@ -193,6 +197,12 @@ class TranslationController:
             j.review_log_path
             for j in completed
             if j.review_log_path and os.path.exists(j.review_log_path) and os.path.getsize(j.review_log_path) > 0
+        ]
+        report_paths = [
+            rp
+            for j in completed
+            for rp in [(j.result or {}).get("report_path")]
+            if rp and os.path.exists(rp) and os.path.getsize(rp) > 0
         ]
 
         output_paths = [j.output_path for j in completed if j.output_path and os.path.exists(j.output_path)]
@@ -218,11 +228,27 @@ class TranslationController:
             chunk_parts.append(f"{total_skipped} skipped")
         chunks_line = f"Chunks: {', '.join(chunk_parts)}"
 
-        rev_line = (
-            f"Review logs: {len(review_logs)} file{'s' if len(review_logs) != 1 else ''} {'have' if len(review_logs) != 1 else 'has'} items to review"
-            if review_logs
-            else "Review logs: None (clean translation)"
-        )
+        extra_parts = []
+        if total_warnings > 0:
+            extra_parts.append(f"{total_warnings} warning{'s' if total_warnings != 1 else ''}")
+        if total_truncated > 0:
+            extra_parts.append(f"{total_truncated} truncated")
+        if total_flattened > 0:
+            extra_parts.append(f"{total_flattened} formatting flattened")
+        if total_skipped_parts > 0:
+            extra_parts.append(f"{total_skipped_parts} skipped document part{'s' if total_skipped_parts != 1 else ''}")
+
+        if review_logs:
+            num = len(review_logs)
+            rev_line = (
+                f"Review logs: {num} file{'s' if num != 1 else ''} {'have' if num != 1 else 'has'} items to review"
+            )
+            if extra_parts:
+                rev_line += f" ({', '.join(extra_parts)})"
+        elif extra_parts:
+            rev_line = f"Review report: {', '.join(extra_parts)}"
+        else:
+            rev_line = "Review report: No issues detected in translated parts (0 skipped parts)"
 
         formatted_text = f"≡ Batch Summary\n{files_line}\n{chunks_line}\nTotal time: {formatted_time}\n{rev_line}"
 
@@ -235,9 +261,14 @@ class TranslationController:
             "reverted_chunks": total_reverted,
             "skipped_chunks": total_skipped,
             "total_chunks": total_chunks,
+            "warnings_count": total_warnings,
+            "truncated_count": total_truncated,
+            "formatting_flattened_count": total_flattened,
+            "skipped_parts_count": total_skipped_parts,
             "elapsed_seconds": elapsed,
             "formatted_time": formatted_time,
             "review_log_paths": review_logs,
+            "report_paths": report_paths,
             "output_paths": output_paths,
             "common_dir": common_dir,
             "formatted_text": formatted_text,

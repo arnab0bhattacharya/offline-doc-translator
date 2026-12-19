@@ -16,11 +16,13 @@ import threading
 from collections.abc import Callable
 from typing import Any
 
-from engine.core import TranslationResult, hash_text, should_translate
+from engine.core import TranslationResult, contains_japanese, hash_text, should_translate
 from engine.errors import ErrorCode, TranslatorError
 from formats.base import BaseFormatHandler
 
-HAS_CJK = re.compile(r"[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FAF]")
+HAS_CJK = re.compile(
+    r"[\u3005-\u3007\u3040-\u309F\u30A0-\u30FF\u32FF\u337B-\u337E\u3400-\u4DBF\u4E00-\u9FFF\uFF66-\uFF9F]"
+)
 
 
 class PDFHandler(BaseFormatHandler):
@@ -255,12 +257,24 @@ class PDFHandler(BaseFormatHandler):
                     ),
                 )
 
-            if text_coverage_ratio < 0.5 and log_cb:
-                log_cb(
-                    f"⚠ Warning: Only {pages_with_text}/{total_pages} pages "
-                    f"({text_coverage_ratio:.0%}) have selectable text. "
-                    f"Remaining pages may be scanned images and will be skipped."
-                )
+            if text_coverage_ratio < 0.5:
+                if log_cb:
+                    log_cb(
+                        f"⚠ Warning: Only {pages_with_text}/{total_pages} pages "
+                        f"({text_coverage_ratio:.0%}) have selectable text. "
+                        f"Remaining pages may be scanned images and will be skipped."
+                    )
+                if review_log_path:
+                    self.engine.log_needs_review(
+                        review_log_path,
+                        "PDF Document",
+                        "low_text_coverage",
+                        f"{total_pages - pages_with_text} pages skipped",
+                        f"pdf_low_cov_{hash_text(input_path)[:8]}",
+                        reason_code="SKIPPED_SCANNED_PAGES",
+                        severity="NEEDS_CHECK",
+                        detail=f"Only {pages_with_text}/{total_pages} pages had selectable text.",
+                    )
 
             if log_cb:
                 log_cb(
@@ -370,9 +384,20 @@ class PDFHandler(BaseFormatHandler):
                     if rect.width < 1.0 or rect.height < 1.0:
                         stats["translated"] -= 1
                         stats["reverted"] += 1
+                        if review_log_path:
+                            self.engine.log_needs_review(
+                                review_log_path,
+                                f"PDF Page {page_num}",
+                                f"TinyRect_b{item['block_no']}",
+                                item["original"],
+                                hash_text(item["original"]),
+                                reason_code="TINY_TEXT_RECT",
+                                severity="DEFINITE_MISMATCH",
+                                detail="Bounding box smaller than 1pt; original text preserved.",
+                            )
                         continue
 
-                    effective_font = "japan" if direction == "en2ja" or HAS_CJK.search(trans_text) else "helv"
+                    effective_font = "japan" if direction == "en2ja" or contains_japanese(trans_text) else "helv"
 
                     # Start fitting from the original font size extracted via span metrics
                     start_fontsize = max(6.0, min(72.0, float(item.get("original_fontsize", 12.0))))

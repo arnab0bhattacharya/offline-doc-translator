@@ -31,6 +31,8 @@ class LLMBackend:
         self.ollama_url = ollama_url.rstrip("/")
         self.generate_url = f"{self.ollama_url}/api/generate"
         self.context_window = context_window
+        self.last_meta: dict = {}
+        self.last_error: str | None = None
 
     def is_available(self) -> bool:
         """Returns True if Ollama service is reachable."""
@@ -96,50 +98,57 @@ class LLMBackend:
     ) -> tuple[str | None, float]:
         """
         Executes standard 2-attempt translation with isomorphic few-shot fallback.
+        Detects length truncation (`done_reason == 'length'`), unclosed `<think>`
+        blocks, HTTP errors, and timeouts without swallowing exceptions silently.
         Returns: (translated_masked_text, elapsed_seconds)
         """
+        self.last_meta = {}
+        self.last_error = None
         prompt_1, prompt_2 = build_prompts(direction, masked_text, number_map, context)
 
-        # Attempt 1 (T=0.1)
-        t0 = time.time()
-        payload_1 = {
-            "model": self.model_name,
-            "prompt": prompt_1,
-            "stream": False,
-            "keep_alive": "10m",
-            "options": {"num_ctx": self.context_window, "temperature": 0.1},
-        }
-
-        try:
-            res_1 = requests.post(self.generate_url, json=payload_1, timeout=120)
-            elapsed_1 = time.time() - t0
-            if res_1.status_code == 200:
-                raw_res = res_1.json().get("response", "").strip()
+        for attempt_idx, (prompt, temp) in enumerate(((prompt_1, 0.1), (prompt_2, 0.0)), start=1):
+            t0 = time.time()
+            payload = {
+                "model": self.model_name,
+                "prompt": prompt,
+                "stream": False,
+                "keep_alive": "10m",
+                "options": {"num_ctx": self.context_window, "temperature": temp},
+            }
+            try:
+                res = requests.post(self.generate_url, json=payload, timeout=120)
+                elapsed = time.time() - t0
+                if res.status_code != 200:
+                    self.last_error = f"HTTP {res.status_code} on attempt {attempt_idx}"
+                    self.last_meta["error_code"] = "BACKEND_HTTP_ERROR"
+                    continue
+                body = res.json()
+                done_reason = str(body.get("done_reason") or "").lower()
+                if done_reason == "length":
+                    self.last_meta["output_truncated"] = True
+                    self.last_error = "Output truncated (done_reason=length)"
+                    continue
+                raw_res = str(body.get("response", "")).strip()
                 result = clean_llm_response(raw_res)
+                if not result and "<think" in raw_res.lower():
+                    self.last_meta["malformed_think"] = True
+                    self.last_error = "Unclosed <think> tag in model response"
+                    continue
                 if verify_placeholders(result, number_map, masked_text):
-                    return result, elapsed_1
-        except Exception:
-            pass
-
-        # Attempt 2 (T=0.0 strict isomorphic few-shot)
-        t1 = time.time()
-        payload_2 = {
-            "model": self.model_name,
-            "prompt": prompt_2,
-            "stream": False,
-            "keep_alive": "10m",
-            "options": {"num_ctx": self.context_window, "temperature": 0.0},
-        }
-
-        try:
-            res_2 = requests.post(self.generate_url, json=payload_2, timeout=120)
-            elapsed_2 = time.time() - t1
-            if res_2.status_code == 200:
-                raw_res = res_2.json().get("response", "").strip()
-                result = clean_llm_response(raw_res)
-                if verify_placeholders(result, number_map, masked_text):
-                    return result, elapsed_2
-        except Exception:
-            pass
+                    self.last_meta = {"output_truncated": False, "attempt": attempt_idx}
+                    self.last_error = None
+                    return result, elapsed
+                self.last_error = f"Placeholder check failed on attempt {attempt_idx}"
+                self.last_meta["placeholder_mismatch"] = True
+            except Exception as exc:
+                err_name = type(exc).__name__
+                self.last_error = f"{err_name}: {exc}"
+                self.last_meta["error_code"] = (
+                    "BACKEND_TIMEOUT"
+                    if "timeout" in err_name.lower() or "timeout" in str(exc).lower()
+                    else "BACKEND_ERROR"
+                )
+                if log_cb:
+                    log_cb(f"  [!] LLM attempt {attempt_idx} error: {self.last_error}")
 
         return None, 0.0

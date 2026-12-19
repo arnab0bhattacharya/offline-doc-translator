@@ -455,20 +455,28 @@ class QuickView(ctk.CTkFrame):
                 location_id="quick_translate",
             )
 
+            res_issues = getattr(result, "issues", None) or []
             if result.was_translated and not result.was_reverted:
                 engine_name = "Google MADLAD-400 3B" if not is_ai else model
-                info_parts = [f"✓ Translated in {result.elapsed:.1f}s via {engine_name}"]
-                if glossary:
-                    active_terms = sum(1 for k in glossary if k in text)
-                    if active_terms:
-                        info_parts.append(f"({active_terms} glossary term{'s' if active_terms != 1 else ''})")
+                if res_issues:
+                    summary = "; ".join(i.message for i in res_issues[:2])
+                    info_parts = [f"⚠ Translated with warnings ({result.elapsed:.1f}s via {engine_name}): {summary}"]
+                else:
+                    info_parts = [f"✓ Translated in {result.elapsed:.1f}s via {engine_name}"]
+                    if glossary:
+                        active_terms = sum(1 for k in glossary if k in text)
+                        if active_terms:
+                            info_parts.append(f"({active_terms} glossary term{'s' if active_terms != 1 else ''})")
                 self.after(0, self._set_quick_result, result.text, " ".join(info_parts))
             else:
+                reason = (
+                    "; ".join(i.message for i in res_issues[:2]) if res_issues else "engine returned invalid output."
+                )
                 self.after(
                     0,
                     self._set_quick_result,
                     "",
-                    "⚠ Translation failed — engine returned invalid output.",
+                    f"⚠ Translation rejected — {reason}",
                 )
 
         except requests.exceptions.ConnectionError:

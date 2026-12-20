@@ -1,0 +1,2 @@
+# Preserve exact bytes (LF) for SHA-256-sealed benchmark files across Windows and Linux checkouts.
+bench/corpus/heldout_do_not_edit/** -text

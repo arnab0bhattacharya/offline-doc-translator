@@ -72,6 +72,27 @@ class TranslationMode(str, Enum):
     PURE_LLM = "pure_llm"
 
 
+_NMT_MODES = frozenset(
+    {
+        TranslationMode.MACHINE_TRANSLATION,
+        TranslationMode.FAST_NMT,
+        TranslationMode.QUALITY_NMT,
+        TranslationMode.NLLB_3B,
+        TranslationMode.MADLAD_3B,
+        "machine_translation",
+        "fast_nmt",
+        "quality_nmt",
+        "nllb_3b",
+        "madlad_3b",
+    }
+)
+
+
+def is_nmt_mode(mode: Any) -> bool:
+    """Returns True when `mode` selects a context-free NMT backend (MADLAD)."""
+    return mode in _NMT_MODES
+
+
 def contains_japanese(text: str) -> bool:
     """Detects Hiragana, Katakana (incl. half-width), iteration marks, CJK ideographs (incl. Ext A/B), and era ligatures."""
     return bool(
@@ -435,6 +456,7 @@ class TranslationEngine:
         self._madlad_backend = None
         self._llm_backend = None
         self._custom_backend = backend
+        self._last_exclusive_mode: str | None = None
 
     @property
     def cache_mgr(self) -> TranslationCache:
@@ -517,50 +539,35 @@ class TranslationEngine:
             # We are using AI Translation: evict MADLAD from memory
             if self._madlad_backend is not None and hasattr(self._madlad_backend, "unload"):
                 self._madlad_backend.unload()
+        self._last_exclusive_mode = (
+            effective_mode.value if isinstance(effective_mode, TranslationMode) else str(effective_mode)
+        )
 
     def get_backend(self, mode: TranslationMode | str | None = None) -> TranslationBackend:
         """Returns the active or requested translation backend instance."""
         if mode is None and self._custom_backend is not None:
             return self._custom_backend
         effective_mode = mode if mode is not None else self.mode
-        self.ensure_backend_exclusive(effective_mode)
-        if effective_mode in (
-            TranslationMode.MACHINE_TRANSLATION,
-            TranslationMode.FAST_NMT,
-            TranslationMode.QUALITY_NMT,
-            TranslationMode.NLLB_3B,
-            TranslationMode.MADLAD_3B,
-            "machine_translation",
-            "fast_nmt",
-            "quality_nmt",
-            "nllb_3b",
-            "madlad_3b",
-        ):
+        mode_key = effective_mode.value if isinstance(effective_mode, TranslationMode) else str(effective_mode)
+        if self._last_exclusive_mode != mode_key:
+            self.ensure_backend_exclusive(effective_mode)
+        if effective_mode in _NMT_MODES:
             return self.madlad_backend
         return self.llm_backend
 
     def set_backend(self, backend: TranslationBackend, mode: TranslationMode | str | None = None) -> None:
         """Registers a custom or replacement translation backend."""
+        self._last_exclusive_mode = None
         if mode is None:
             self._custom_backend = backend
-        elif mode in (
-            TranslationMode.MACHINE_TRANSLATION,
-            TranslationMode.FAST_NMT,
-            TranslationMode.QUALITY_NMT,
-            TranslationMode.NLLB_3B,
-            TranslationMode.MADLAD_3B,
-            "machine_translation",
-            "fast_nmt",
-            "quality_nmt",
-            "nllb_3b",
-            "madlad_3b",
-        ):
+        elif mode in _NMT_MODES:
             self._madlad_backend = backend
         else:
             self._llm_backend = backend
 
     def unload_backends(self) -> None:
         """Unloads in-memory backends (both MADLAD and Ollama) and frees model memory."""
+        self._last_exclusive_mode = None
         if self._madlad_backend is not None and hasattr(self._madlad_backend, "unload"):
             self._madlad_backend.unload()
         if self._llm_backend is not None and hasattr(self._llm_backend, "unload"):
@@ -943,8 +950,10 @@ class TranslationEngine:
         """
         key = hash_text(text)
         mode_str = self.mode.value if isinstance(self.mode, TranslationMode) else str(self.mode)
-        fp = self._cache_fingerprint(context)
-        dir_cache = self._get_direction_cache(direction, context)
+        # NMT backend ignores surrounding `context` (passes context=None), so excluding it
+        # from the cache fingerprint prevents spurious cache misses across rows/slides/docs.
+        fp = self._cache_fingerprint(None)
+        dir_cache = self._get_direction_cache(direction, None)
 
         # 1. Check persistent cache
         cached_trans = self._cache_mgr.get(key=key, direction=direction, fingerprint=fp, mode=mode_str)
@@ -954,7 +963,7 @@ class TranslationEngine:
         if cached_trans is not None:
             c_verdict, c_issues, c_trunc = self._audit_translated_output(text, cached_trans, direction, location_id)
             if c_verdict != Verdict.DEFINITE_MISMATCH:
-                self._record_cache_access(direction, context, key)
+                self._record_cache_access(direction, None, key)
                 preview_src = (text[:24] + "..") if len(text) > 26 else text
                 preview_res = (cached_trans[:24] + "..") if len(cached_trans) > 26 else cached_trans
                 if self.logger:
@@ -1130,7 +1139,7 @@ class TranslationEngine:
             # 7. Store ONLY verified-clean output in cache
             self._cache_mgr.put(key=key, direction=direction, fingerprint=fp, value=final_trans, mode=mode_str)
             dir_cache[key] = final_trans
-            self._record_cache_access(direction, context, key)
+            self._record_cache_access(direction, None, key)
 
         preview_res = (final_trans[:30] + "..") if len(final_trans) > 32 else final_trans
         if self.logger:

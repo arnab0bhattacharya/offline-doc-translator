@@ -19,6 +19,7 @@ from engine.core import (
     contains_japanese,
     contains_latin,
     hash_text,
+    is_nmt_mode,
     should_translate,
     unescape_xml,
 )
@@ -322,6 +323,7 @@ class BaseFormatHandler(ABC):
         cancel_event: threading.Event | None = None,
         extra_nsmap: dict[str, str] | None = None,
         safety_report: SafetyReport | None = None,
+        doc_unique_results: dict[str, TranslationResult] | None = None,
     ) -> str | None:
         """
         Shared logic for translating and replacing text units within an OOXML paragraph:
@@ -389,17 +391,33 @@ class BaseFormatHandler(ABC):
         context_str = context(full_text) if callable(context) else context
         chunk_id = hash_text(full_text)[:8]
 
-        result = self.engine.translate_chunk(
-            text=full_text,
-            direction=direction,
-            context=context_str,
-            location_id=part_name,
-            chunk_id=chunk_id,
-            review_log_path=review_log_path,
-            log_cb=log_cb,
-        )
-        if isinstance(result, tuple):
-            result = TranslationResult(*result)
+        use_unique_memo = doc_unique_results is not None and is_nmt_mode(getattr(self.engine, "mode", None))
+        if use_unique_memo and full_text in doc_unique_results:
+            result = doc_unique_results[full_text]
+            if result.was_reverted and review_log_path:
+                self.engine.log_needs_review(
+                    review_log_path,
+                    part_name,
+                    chunk_id,
+                    full_text,
+                    hash_text(full_text),
+                    reason_code=result.issues[0].code if getattr(result, "issues", None) else "TRANSLATION_FAILED",
+                    severity=result.verdict.value if hasattr(result, "verdict") else "",
+                )
+        else:
+            result = self.engine.translate_chunk(
+                text=full_text,
+                direction=direction,
+                context=context_str,
+                location_id=part_name,
+                chunk_id=chunk_id,
+                review_log_path=review_log_path,
+                log_cb=log_cb,
+            )
+            if isinstance(result, tuple):
+                result = TranslationResult(*result)
+            if use_unique_memo:
+                doc_unique_results[full_text] = result
 
         if cancel_event and cancel_event.is_set():
             raise TranslatorError(ErrorCode.E09, detail="Translation cancelled by user.")

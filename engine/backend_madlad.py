@@ -416,11 +416,17 @@ class MADLADBackend(TranslationBackend):
                 self.last_meta["input_truncated"] = True
             tokenized_batch.append(pieces)
 
+        # Sort inputs by tokenized length so CTranslate2 groups similarly sized sequences
+        # together (minimizing attention/KV padding waste), then scatter back to original order.
+        order = sorted(range(len(tokenized_batch)), key=lambda i: len(tokenized_batch[i]))
+        sorted_tokens = [tokenized_batch[i] for i in order]
+        max_batch_size = min(len(sorted_tokens), 16)
+
         beam_size = 1 if self._active_device == "cpu" else 4
         step_results = translator.translate_batch(
-            tokenized_batch,
+            sorted_tokens,
             batch_type="examples",
-            max_batch_size=len(texts),
+            max_batch_size=max_batch_size,
             beam_size=beam_size,
             repetition_penalty=1.2,
             no_repeat_ngram_size=3,
@@ -428,14 +434,14 @@ class MADLADBackend(TranslationBackend):
             max_decoding_length=max_decoding_length,
         )
 
-        translated_texts = []
-        for res in step_results:
+        translated_texts = [""] * len(texts)
+        for orig_idx, res in zip(order, step_results, strict=True):
             hyp = res.hypotheses[0]
             if len(hyp) >= max_decoding_length:
                 self.last_meta["output_truncated"] = True
             # Strip eos/bos if present
             cleaned_pieces = [p for p in hyp if p not in ("<s>", "</s>")]
             decoded = sp.decode_pieces(cleaned_pieces)
-            translated_texts.append(decoded.strip())
+            translated_texts[orig_idx] = decoded.strip()
 
         return translated_texts

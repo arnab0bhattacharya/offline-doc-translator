@@ -345,6 +345,62 @@ _UNIT_DEFS: dict[str, tuple[str, Decimal]] = {
 _JP_QUANTIFIER_CONTEXT = set("円万億兆年月日時分秒社名人件回台個倍割点歳階ページ本枚社")
 _IDENTIFIER_RE = re.compile(r"https?://\S+|\b[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+\b|\[\[N\d+\]\]|\[\[GLOSSARY_[A-Z]+\]\]")
 
+_MONTH_NAMES_ALT = "|".join(sorted(_MONTH_MAP.keys(), key=len, reverse=True))
+_ORD_WORDS_ALT = "|".join(_ORDINAL_WORDS.keys())
+
+_JP_ERA_RE = re.compile(
+    r"(令和|平成|昭和|大正|明治)\s*(元|\d{1,2}|[〇一二三四五六七八九十]+)\s*年"
+    r"(?:\s*(\d{1,2})\s*月(?:\s*(\d{1,2})\s*日)?)?"
+)
+_EN_ERA_RE = re.compile(
+    r"\b(Reiwa|Heisei|Showa|Taisho|Meiji)\s+(元|\d{1,2})(?:\s*\(\s*(\d{4})\s*\))?\b",
+    re.IGNORECASE,
+)
+_JP_FULL_DATE_RE = re.compile(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日")
+_JP_YM_RE = re.compile(r"(\d{4})\s*年\s*(\d{1,2})\s*月")
+_JP_MD_RE = re.compile(r"(\d{1,2})\s*月\s*(\d{1,2})\s*日")
+_JP_Y_RE = re.compile(r"(?<!\d)(\d{4})\s*年")
+_ISO_DATE_RE = re.compile(r"(?<![A-Za-z0-9])(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?![A-Za-z0-9])")
+_EN_MDY_RE = re.compile(
+    rf"\b({_MONTH_NAMES_ALT})\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?(?:\s*,\s*(\d{{4}}))?\b",
+    re.IGNORECASE,
+)
+_EN_DMY_RE = re.compile(
+    rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+({_MONTH_NAMES_ALT})\.?(?:\s*,?\s*(\d{{4}}))?\b",
+    re.IGNORECASE,
+)
+_EN_MY_RE = re.compile(rf"\b({_MONTH_NAMES_ALT})\.?\s+(\d{{4}})\b", re.IGNORECASE)
+_EN_M_ONLY_RE = re.compile(rf"\b({_MONTH_NAMES_ALT})\b", re.IGNORECASE)
+_DATE_PREP_RE = re.compile(r"\b(?:in|by|on|of|from|since|until|during|early|mid|late)\s+$")
+_JP_M_RE = re.compile(r"(?<!\d)(\d{1,2})\s*月")
+_JP_Q_RE = re.compile(r"第\s*([1-4一二三四])\s*四半期")
+_EN_Q_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:Q([1-4])|([1-4])Q)(?![A-Za-z0-9])"
+    r"|\b(first|second|third|fourth|1st|2nd|3rd|4th)\s+quarter\b",
+    re.IGNORECASE,
+)
+_CURR_PRE_RE = re.compile(
+    r"(?<![A-Za-z0-9])(USD|JPY|EUR|GBP|\$|¥|€|£)\s*"
+    r"(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?"
+    r"(?:\s*(trillion|billion|million|thousand|hundred|T|B|M|k)(?![A-Za-z0-9]))?",
+    re.IGNORECASE,
+)
+_EN_SCALE_TAIL_RE = re.compile(
+    r"^\s*(trillion|billion|million|thousand|hundred|T|B|M|k)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_UNIT_TAIL_RE = re.compile(
+    r"^\s*(Tbps|Gbps|Mbps|Kbps|kbps|bps|tonnes|tonne|tons|ton|TB|GB|MB|KB|kB|Tb|Gb|Mb|Kb|kb|km|cm|mm|kg|mg|mL|ml|pt|m|g|t|L|l|B|b|ポイント)(?![A-Za-z0-9])"
+)
+_PCT_TAIL_RE = re.compile(r"^\s*(?:%|percent\b|パーセント)", re.IGNORECASE)
+_CURR_TAIL_RE = re.compile(
+    r"^\s*(円|yen\b|JPY\b|dollars?\b|USD\b|euros?\b|EUR\b|pounds?\b|GBP\b)",
+    re.IGNORECASE,
+)
+_ORD_SUFFIX_RE = re.compile(r"^(?:st|nd|rd|th)\b", re.IGNORECASE)
+_FOUR_DIGIT_RE = re.compile(r"\d{4}")
+_ORD_WORD_RE = re.compile(rf"\b({_ORD_WORDS_ALT})\b", re.IGNORECASE)
+
 
 def _normalize_text(text: str) -> str:
     return text.translate(_ERA_LIGATURES).translate(_WIDTH_AND_SIGN_MAP)
@@ -535,11 +591,7 @@ def extract_values(text: str) -> list[ParsedValue]:
         _mark_consumed(used, val.span[0], val.span[1])
 
     # 1. Japanese era dates: 令和6年4月1日, 令和元年5月1日, 平成30年, Reiwa 6 (2024)
-    jp_era_re = re.compile(
-        r"(令和|平成|昭和|大正|明治)\s*(元|\d{1,2}|[〇一二三四五六七八九十]+)\s*年"
-        r"(?:\s*(\d{1,2})\s*月(?:\s*(\d{1,2})\s*日)?)?"
-    )
-    for m in jp_era_re.finditer(masked):
+    for m in _JP_ERA_RE.finditer(masked):
         if _is_consumed(used, m.start(), m.end()):
             continue
         era_num = _parse_era_number(m.group(2))
@@ -565,11 +617,7 @@ def extract_values(text: str) -> list[ParsedValue]:
             )
         )
 
-    en_era_re = re.compile(
-        r"\b(Reiwa|Heisei|Showa|Taisho|Meiji)\s+(元|\d{1,2})(?:\s*\(\s*(\d{4})\s*\))?\b",
-        re.IGNORECASE,
-    )
-    for m in en_era_re.finditer(masked):
+    for m in _EN_ERA_RE.finditer(masked):
         if _is_consumed(used, m.start(), m.end()):
             continue
         era_num = _parse_era_number(m.group(2))
@@ -588,8 +636,7 @@ def extract_values(text: str) -> list[ParsedValue]:
         )
 
     # 2. Numeric calendar dates (Japanese 年/月/日 and ISO/slash dates)
-    jp_full_date_re = re.compile(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日")
-    for m in jp_full_date_re.finditer(masked):
+    for m in _JP_FULL_DATE_RE.finditer(masked):
         if _is_consumed(used, m.start(), m.end()):
             continue
         y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
@@ -606,8 +653,7 @@ def extract_values(text: str) -> list[ParsedValue]:
                 )
             )
 
-    jp_ym_re = re.compile(r"(\d{4})\s*年\s*(\d{1,2})\s*月")
-    for m in jp_ym_re.finditer(masked):
+    for m in _JP_YM_RE.finditer(masked):
         if _is_consumed(used, m.start(), m.end()):
             continue
         y, mo = int(m.group(1)), int(m.group(2))
@@ -623,8 +669,7 @@ def extract_values(text: str) -> list[ParsedValue]:
                 )
             )
 
-    jp_md_re = re.compile(r"(\d{1,2})\s*月\s*(\d{1,2})\s*日")
-    for m in jp_md_re.finditer(masked):
+    for m in _JP_MD_RE.finditer(masked):
         if _is_consumed(used, m.start(), m.end()):
             continue
         mo, d = int(m.group(1)), int(m.group(2))
@@ -640,15 +685,13 @@ def extract_values(text: str) -> list[ParsedValue]:
                 )
             )
 
-    jp_y_re = re.compile(r"(?<!\d)(\d{4})\s*年")
-    for m in jp_y_re.finditer(masked):
+    for m in _JP_Y_RE.finditer(masked):
         if _is_consumed(used, m.start(), m.end()):
             continue
         y = int(m.group(1))
         _add(ParsedValue(kind="date", canonical=f"{y:04d}", year=y, raw_digits=str(y), span=(m.start(), m.end())))
 
-    iso_date_re = re.compile(r"(?<![A-Za-z0-9])(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?![A-Za-z0-9])")
-    for m in iso_date_re.finditer(masked):
+    for m in _ISO_DATE_RE.finditer(masked):
         if _is_consumed(used, m.start(), m.end()):
             continue
         y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
@@ -666,12 +709,7 @@ def extract_values(text: str) -> list[ParsedValue]:
             )
 
     # 3. English month-based dates (strict boundaries + context anchoring for ambiguous words)
-    month_names_alt = "|".join(sorted(_MONTH_MAP.keys(), key=len, reverse=True))
-    en_mdy_re = re.compile(
-        rf"\b({month_names_alt})\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?(?:\s*,\s*(\d{{4}}))?\b",
-        re.IGNORECASE,
-    )
-    for m in en_mdy_re.finditer(masked):
+    for m in _EN_MDY_RE.finditer(masked):
         if _is_consumed(used, m.start(), m.end()):
             continue
         mo = _MONTH_MAP[m.group(1).lower()]
@@ -691,11 +729,7 @@ def extract_values(text: str) -> list[ParsedValue]:
                 )
             )
 
-    en_dmy_re = re.compile(
-        rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+({month_names_alt})\.?(?:\s*,?\s*(\d{{4}}))?\b",
-        re.IGNORECASE,
-    )
-    for m in en_dmy_re.finditer(masked):
+    for m in _EN_DMY_RE.finditer(masked):
         if _is_consumed(used, m.start(), m.end()):
             continue
         d = int(m.group(1))
@@ -715,8 +749,7 @@ def extract_values(text: str) -> list[ParsedValue]:
                 )
             )
 
-    en_my_re = re.compile(rf"\b({month_names_alt})\.?\s+(\d{{4}})\b", re.IGNORECASE)
-    for m in en_my_re.finditer(masked):
+    for m in _EN_MY_RE.finditer(masked):
         if _is_consumed(used, m.start(), m.end()):
             continue
         mo = _MONTH_MAP[m.group(1).lower()]
@@ -733,22 +766,20 @@ def extract_values(text: str) -> list[ParsedValue]:
         )
 
     # Standalone month names (strict word boundary; ambiguous words require date preposition)
-    en_m_only_re = re.compile(rf"\b({month_names_alt})\b", re.IGNORECASE)
-    for m in en_m_only_re.finditer(masked):
+    for m in _EN_M_ONLY_RE.finditer(masked):
         if _is_consumed(used, m.start(), m.end()):
             continue
         raw_word = m.group(1)
         lower_word = raw_word.lower()
         if lower_word in _AMBIGUOUS_MONTH_WORDS:
             prefix = masked[max(0, m.start() - 16) : m.start()].lower()
-            if not re.search(r"\b(?:in|by|on|of|from|since|until|during|early|mid|late)\s+$", prefix):
+            if not _DATE_PREP_RE.search(prefix):
                 continue
         mo = _MONTH_MAP[lower_word]
         _add(ParsedValue(kind="date", canonical=f"M{mo:02d}", month=mo, raw_digits=str(mo), span=(m.start(), m.end())))
 
     # Standalone Japanese month N月
-    jp_m_re = re.compile(r"(?<!\d)(\d{1,2})\s*月")
-    for m in jp_m_re.finditer(masked):
+    for m in _JP_M_RE.finditer(masked):
         if _is_consumed(used, m.start(), m.end()):
             continue
         mo = int(m.group(1))
@@ -760,20 +791,14 @@ def extract_values(text: str) -> list[ParsedValue]:
             )
 
     # 4. Quarters: 第1四半期, Q1, 1Q, first quarter, 1st quarter
-    jp_q_re = re.compile(r"第\s*([1-4一二三四])\s*四半期")
-    for m in jp_q_re.finditer(masked):
+    for m in _JP_Q_RE.finditer(masked):
         if _is_consumed(used, m.start(), m.end()):
             continue
         q_raw = m.group(1)
         q = int(q_raw) if q_raw.isdigit() else _KANJI_DIGITS[q_raw]
         _add(ParsedValue(kind="quarter", canonical=f"Q{q}", quarter=q, raw_digits=str(q), span=(m.start(), m.end())))
 
-    en_q_re = re.compile(
-        r"(?<![A-Za-z0-9])(?:Q([1-4])|([1-4])Q)(?![A-Za-z0-9])"
-        r"|\b(first|second|third|fourth|1st|2nd|3rd|4th)\s+quarter\b",
-        re.IGNORECASE,
-    )
-    for m in en_q_re.finditer(masked):
+    for m in _EN_Q_RE.finditer(masked):
         if _is_consumed(used, m.start(), m.end()):
             continue
         q_str = m.group(1) or m.group(2)
@@ -785,13 +810,7 @@ def extract_values(text: str) -> list[ParsedValue]:
         _add(ParsedValue(kind="quarter", canonical=f"Q{q}", quarter=q, raw_digits=str(q), span=(m.start(), m.end())))
 
     # 5. Currency-prefixed English/symbol values: $1,000, ¥350,000,000, USD 50 million
-    curr_pre_re = re.compile(
-        r"(?<![A-Za-z0-9])(USD|JPY|EUR|GBP|\$|¥|€|£)\s*"
-        r"(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?"
-        r"(?:\s*(trillion|billion|million|thousand|hundred|T|B|M|k)(?![A-Za-z0-9]))?",
-        re.IGNORECASE,
-    )
-    for m in curr_pre_re.finditer(masked):
+    for m in _CURR_PRE_RE.finditer(masked):
         if _is_consumed(used, m.start(), m.end()):
             continue
         currency = _CURRENCY_PREFIX_MAP.get(m.group(1).upper(), _CURRENCY_PREFIX_MAP.get(m.group(1), ""))
@@ -843,16 +862,9 @@ def extract_values(text: str) -> list[ParsedValue]:
         # Check English scale suffix if no Japanese large unit was consumed (e.g. "350 million", "42M", "500k")
         tail = masked[end_pos:]
         consumed_end = end_pos
-        en_scale_m = re.match(
-            r"^\s*(trillion|billion|million|thousand|hundred|T|B|M|k)(?![A-Za-z0-9])",
-            tail,
-            re.IGNORECASE,
-        )
+        en_scale_m = _EN_SCALE_TAIL_RE.match(tail)
         # Disambiguate "500 MB" / "32 GB" / "100 km" / "500 kg" (unit takes precedence over single-letter k/M/B/T!)
-        unit_m = re.match(
-            r"^\s*(Tbps|Gbps|Mbps|Kbps|kbps|bps|tonnes|tonne|tons|ton|TB|GB|MB|KB|kB|Tb|Gb|Mb|Kb|kb|km|cm|mm|kg|mg|mL|ml|pt|m|g|t|L|l|B|b|ポイント)(?![A-Za-z0-9])",
-            tail,
-        )
+        unit_m = _UNIT_TAIL_RE.match(tail)
         if unit_m:
             unit_key = unit_m.group(1)
             dim, mult = _UNIT_DEFS[unit_key]
@@ -885,7 +897,7 @@ def extract_values(text: str) -> list[ParsedValue]:
         amt *= sign_mult
 
         # Percent suffix
-        pct_m = re.match(r"^\s*(?:%|percent\b|パーセント)", tail, re.IGNORECASE)
+        pct_m = _PCT_TAIL_RE.match(tail)
         if pct_m:
             _add(
                 ParsedValue(
@@ -902,11 +914,7 @@ def extract_values(text: str) -> list[ParsedValue]:
             continue
 
         # Currency suffix (円, yen, JPY, USD, dollars, EUR, euros, GBP, pounds)
-        curr_m = re.match(
-            r"^\s*(円|yen\b|JPY\b|dollars?\b|USD\b|euros?\b|EUR\b|pounds?\b|GBP\b)",
-            tail,
-            re.IGNORECASE,
-        )
+        curr_m = _CURR_TAIL_RE.match(tail)
         if curr_m:
             currency = _CURRENCY_SUFFIX_MAP[curr_m.group(1).lower()]
             _add(
@@ -925,12 +933,12 @@ def extract_values(text: str) -> list[ParsedValue]:
             continue
 
         # Skip trailing ordinal suffix on English numbers (1st, 2nd, 3rd, 4th)
-        ord_m = re.match(r"^(?:st|nd|rd|th)\b", tail, re.IGNORECASE)
+        ord_m = _ORD_SUFFIX_RE.match(tail)
         if ord_m:
             consumed_end += ord_m.end()
 
         # Check if bare 4-digit year (1900-2099) -> keep as date(year) so it matches 令和N年 / 2024年
-        if not sign_exp and not has_jp_scale and not ord_m and re.fullmatch(r"\d{4}", masked[i:consumed_end]):
+        if not sign_exp and not has_jp_scale and not ord_m and _FOUR_DIGIT_RE.fullmatch(masked[i:consumed_end]):
             yr = int(masked[i:consumed_end])
             if 1900 <= yr <= 2099:
                 _add(
@@ -959,9 +967,7 @@ def extract_values(text: str) -> list[ParsedValue]:
         i = consumed_end
 
     # 7. Spelled-out English ordinals (excluding sentence-opener discourse markers like "First, ...")
-    ord_words_alt = "|".join(_ORDINAL_WORDS.keys())
-    ord_word_re = re.compile(rf"\b({ord_words_alt})\b", re.IGNORECASE)
-    for m in ord_word_re.finditer(masked):
+    for m in _ORD_WORD_RE.finditer(masked):
         if _is_consumed(used, m.start(), m.end()):
             continue
         before = masked[: m.start()].rstrip()

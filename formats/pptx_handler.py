@@ -67,6 +67,7 @@ class PPTXHandler(BaseFormatHandler):
         cancel_event: threading.Event | None = None,
         extra_nsmap: dict[str, str] | None = None,
         safety_report: SafetyReport | None = None,
+        doc_unique_results: dict | None = None,
     ) -> str:
         # 1. Protect <a:fld> blocks
         fld_pattern = re.compile(rf"<a:fld\b{XML_TAG_ATTRS}>.*?</a:fld>", re.DOTALL)
@@ -126,6 +127,7 @@ class PPTXHandler(BaseFormatHandler):
                         cancel_event=cancel_event,
                         extra_nsmap=extra_nsmap,
                         safety_report=safety_report,
+                        doc_unique_results=doc_unique_results,
                     )
 
                     replacement = p_start + new_p_content + p_end if new_p_content is not None else match.group(0)
@@ -200,6 +202,7 @@ class PPTXHandler(BaseFormatHandler):
                 log_cb(f"[*] Found {total_translatable} translatable paragraph(s) across {len(slide_files)} slide(s).")
 
             progress_state = {"current": 0, "total": max(1, total_translatable)}
+            doc_unique_results: dict = {}
 
             for idx, filename in enumerate(slide_files):
                 if cancel_event and cancel_event.is_set():
@@ -246,6 +249,7 @@ class PPTXHandler(BaseFormatHandler):
                     cancel_event=cancel_event,
                     extra_nsmap=part_nsmap,
                     safety_report=report,
+                    doc_unique_results=doc_unique_results,
                 )
 
                 with open(file_path, "w", encoding="utf-8") as f:

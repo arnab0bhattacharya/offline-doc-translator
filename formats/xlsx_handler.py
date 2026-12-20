@@ -21,6 +21,7 @@ from engine.core import (
     contains_japanese,
     contains_latin,
     hash_text,
+    is_nmt_mode,
     should_translate,
     unescape_xml,
 )
@@ -146,6 +147,7 @@ class XLSXHandler(BaseFormatHandler):
         cancel_event: threading.Event | None = None,
         rich_style_counts: dict[int, int] | None = None,
         safety_report: SafetyReport | None = None,
+        doc_unique_results: dict[str, TranslationResult] | None = None,
     ) -> str:
         row_pattern = re.compile(rf"(<row\b{XML_TAG_ATTRS}>)(.*?)(</row>)", re.DOTALL)
         cell_pattern = re.compile(rf"<c(\b{XML_TAG_ATTRS}?)(?:>(.*?)</c>|/>)", re.DOTALL)
@@ -250,17 +252,37 @@ class XLSXHandler(BaseFormatHandler):
                         )
                         chunk_id = f"{cell['ref']}_{hash_text(raw_text)[:6]}"
 
-                        result = self.engine.translate_chunk(
-                            text=raw_text,
-                            direction=direction,
-                            context=context,
-                            location_id=f"{sheet_name}!{cell['ref']}",
-                            chunk_id=chunk_id,
-                            review_log_path=review_log_path,
-                            log_cb=log_cb,
+                        use_unique_memo = doc_unique_results is not None and is_nmt_mode(
+                            getattr(self.engine, "mode", None)
                         )
-                        if isinstance(result, tuple):
-                            result = TranslationResult(*result)
+                        if use_unique_memo and raw_text in doc_unique_results:
+                            result = doc_unique_results[raw_text]
+                            if result.was_reverted and review_log_path:
+                                self.engine.log_needs_review(
+                                    review_log_path,
+                                    f"{sheet_name}!{cell['ref']}",
+                                    chunk_id,
+                                    raw_text,
+                                    hash_text(raw_text),
+                                    reason_code=result.issues[0].code
+                                    if getattr(result, "issues", None)
+                                    else "TRANSLATION_FAILED",
+                                    severity=result.verdict.value if hasattr(result, "verdict") else "",
+                                )
+                        else:
+                            result = self.engine.translate_chunk(
+                                text=raw_text,
+                                direction=direction,
+                                context=context,
+                                location_id=f"{sheet_name}!{cell['ref']}",
+                                chunk_id=chunk_id,
+                                review_log_path=review_log_path,
+                                log_cb=log_cb,
+                            )
+                            if isinstance(result, tuple):
+                                result = TranslationResult(*result)
+                            if use_unique_memo:
+                                doc_unique_results[raw_text] = result
 
                         if cancel_event and cancel_event.is_set():
                             raise TranslatorError(ErrorCode.E09, detail="Translation cancelled by user.")
@@ -390,6 +412,7 @@ class XLSXHandler(BaseFormatHandler):
                 log_cb(f"[*] Found {total_translatable} cell(s) matching translation direction '{direction}'.")
 
             progress_state = {"current": 0, "total": max(1, total_translatable)}
+            doc_unique_results: dict[str, TranslationResult] = {}
 
             # 2. Process worksheets with live cell updates
             for filename in sheet_files:
@@ -435,6 +458,7 @@ class XLSXHandler(BaseFormatHandler):
                     cancel_event=cancel_event,
                     rich_style_counts=rich_style_counts,
                     safety_report=report,
+                    doc_unique_results=doc_unique_results,
                 )
 
                 with open(sheet_path, "w", encoding="utf-8") as f:

@@ -49,6 +49,7 @@ class DOCXHandler(BaseFormatHandler):
         cancel_event: threading.Event | None = None,
         extra_nsmap: dict[str, str] | None = None,
         safety_report: SafetyReport | None = None,
+        doc_unique_results: dict | None = None,
     ) -> str:
         p_open = rf"<w:p\b{XML_TAG_ATTRS}(?<!/)>"
         innermost_p_pattern = re.compile(
@@ -97,6 +98,7 @@ class DOCXHandler(BaseFormatHandler):
                         cancel_event=cancel_event,
                         extra_nsmap=extra_nsmap,
                         safety_report=safety_report,
+                        doc_unique_results=doc_unique_results,
                     )
 
                     replacement = p_start + new_p_content + p_end if new_p_content is not None else match.group(0)
@@ -181,6 +183,7 @@ class DOCXHandler(BaseFormatHandler):
                 )
 
             progress_state = {"current": 0, "total": max(1, total_translatable)}
+            doc_unique_results: dict = {}
 
             for label, file_path in target_files:
                 if cancel_event and cancel_event.is_set():
@@ -224,6 +227,7 @@ class DOCXHandler(BaseFormatHandler):
                     cancel_event=cancel_event,
                     extra_nsmap=part_nsmap,
                     safety_report=report,
+                    doc_unique_results=doc_unique_results,
                 )
 
                 with open(file_path, "w", encoding="utf-8") as f:

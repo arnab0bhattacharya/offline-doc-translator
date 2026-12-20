@@ -105,6 +105,7 @@ class LLMBackend:
         self.last_meta = {}
         self.last_error = None
         prompt_1, prompt_2 = build_prompts(direction, masked_text, number_map, context)
+        send_think_false = True
 
         for attempt_idx, (prompt, temp) in enumerate(((prompt_1, 0.1), (prompt_2, 0.0)), start=1):
             t0 = time.time()
@@ -115,8 +116,14 @@ class LLMBackend:
                 "keep_alive": "10m",
                 "options": {"num_ctx": self.context_window, "temperature": temp},
             }
+            if send_think_false:
+                payload["think"] = False
             try:
                 res = requests.post(self.generate_url, json=payload, timeout=120)
+                if res.status_code == 400 and send_think_false and "think" in res.text.lower():
+                    send_think_false = False
+                    payload.pop("think", None)
+                    res = requests.post(self.generate_url, json=payload, timeout=120)
                 elapsed = time.time() - t0
                 if res.status_code != 200:
                     self.last_error = f"HTTP {res.status_code} on attempt {attempt_idx}"

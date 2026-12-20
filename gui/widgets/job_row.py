@@ -221,7 +221,7 @@ class JobRow(ctk.CTkFrame):
         report_target = getattr(self, "_report_path", "")
         opened = False
         for path in (target, report_target):
-            if path and os.path.exists(path):
+            if isinstance(path, (str, os.PathLike)) and path and os.path.exists(path):
                 try:
                     open_file_in_os(path)
                     opened = True
@@ -235,7 +235,14 @@ class JobRow(ctk.CTkFrame):
         """Applies updated status, progress, and error display for the job."""
         self._output_path = getattr(job, "output_path", "") or self._output_path
         self._review_log_path = getattr(job, "review_log_path", "") or self._review_log_path
-        self._report_path = (getattr(job, "result", None) or {}).get("report_path") or getattr(self, "_report_path", "")
+        raw_result = getattr(job, "result", None)
+        res_report = raw_result.get("report_path") if isinstance(raw_result, dict) else None
+        prev_report = getattr(self, "_report_path", "")
+        self._report_path = (
+            res_report
+            if isinstance(res_report, (str, os.PathLike)) and res_report
+            else (prev_report if isinstance(prev_report, (str, os.PathLike)) else "")
+        )
 
         pct = job.progress / 100.0
         self.progress_bar.set(pct)
@@ -285,7 +292,7 @@ class JobRow(ctk.CTkFrame):
                 m, s = divmod(secs, 60)
                 elapsed = f" ({m:02d}:{s:02d})"
 
-            stats = getattr(job, "result", None) or {}
+            stats = raw_result if isinstance(raw_result, dict) else {}
             reverted = stats.get("reverted", 0)
             skipped = stats.get("skipped", 0)
             translated = stats.get("translated", 0)
@@ -332,14 +339,17 @@ class JobRow(ctk.CTkFrame):
                 self.open_file_button.pack(side="left", padx=2)
                 self.open_folder_button.pack(side="left", padx=2)
                 has_review_file = (
-                    self._review_log_path
+                    isinstance(self._review_log_path, (str, os.PathLike))
+                    and bool(self._review_log_path)
                     and os.path.exists(self._review_log_path)
                     and os.path.getsize(self._review_log_path) > 0
                 )
+                report_path = getattr(self, "_report_path", "")
                 has_report_file = (
-                    getattr(self, "_report_path", "")
-                    and os.path.exists(self._report_path)
-                    and os.path.getsize(self._report_path) > 0
+                    isinstance(report_path, (str, os.PathLike))
+                    and bool(report_path)
+                    and os.path.exists(report_path)
+                    and os.path.getsize(report_path) > 0
                 )
                 if has_review_file or has_report_file:
                     self.review_button.pack(side="left", padx=2)

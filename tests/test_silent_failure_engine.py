@@ -285,5 +285,57 @@ class TestMixedLanguageScriptDetection(unittest.TestCase):
             self.assertTrue(any(i.code == "MIXED_LANG_SKIPPED" for i in res.issues))
 
 
+class TestMockedBackendMetadataSafety(unittest.TestCase):
+    def test_nmt_llm_and_batch_ignore_non_dict_mock_metadata(self):
+        with tempfile.TemporaryDirectory() as td:
+            # 1. NMT single chunk with MagicMock backend
+            nmt_backend = MagicMock()
+            nmt_backend.name = "madlad"
+            nmt_backend.translate.return_value = ("こんにちは世界", 0.2)
+            nmt_engine = TranslationEngine(
+                mode=TranslationMode.MACHINE_TRANSLATION,
+                cache_file=os.path.join(td, "nmt.json"),
+            )
+            nmt_engine.set_backend(nmt_backend, mode=TranslationMode.MACHINE_TRANSLATION)
+            res_nmt = nmt_engine.translate_chunk("Hello world", direction="en2ja", location_id="t1")
+            self.assertTrue(res_nmt.was_translated)
+            self.assertFalse(res_nmt.was_reverted)
+            self.assertFalse(res_nmt.truncated)
+            self.assertEqual(res_nmt.text, "こんにちは世界")
+            self.assertEqual(res_nmt.verdict, Verdict.VERIFIED_OK)
+
+            # 2. NMT empty output with MagicMock backend uses clean EMPTY_OUTPUT code
+            nmt_backend.translate.return_value = ("", 0.1)
+            res_empty = nmt_engine.translate_chunk("Second sentence", direction="en2ja", location_id="t2")
+            self.assertTrue(res_empty.was_reverted)
+            self.assertFalse(res_empty.truncated)
+            self.assertEqual(res_empty.issues[0].code, "EMPTY_OUTPUT")
+            self.assertEqual(res_empty.issues[0].message, "Backend returned empty output.")
+
+            # 3. NMT batch path with MagicMock backend
+            nmt_backend.translate_batch.return_value = ["おはようございます"]
+            batch_res = nmt_engine.translate_nmt_batch(["Good morning"], direction="en2ja")
+            self.assertIn("Good morning", batch_res)
+            self.assertTrue(batch_res["Good morning"].was_translated)
+            self.assertFalse(batch_res["Good morning"].truncated)
+            self.assertEqual(batch_res["Good morning"].verdict, Verdict.VERIFIED_OK)
+
+            # 4. LLM path with MagicMock backend
+            llm_backend = MagicMock()
+            llm_backend.name = "llm"
+            llm_backend.translate.return_value = ("こんにちは世界", 0.3)
+            llm_engine = TranslationEngine(
+                mode=TranslationMode.AI_TRANSLATION,
+                cache_file=os.path.join(td, "llm.json"),
+            )
+            llm_engine.set_backend(llm_backend, mode=TranslationMode.AI_TRANSLATION)
+            res_llm = llm_engine.translate_chunk("Hello world", direction="en2ja", location_id="t3")
+            self.assertTrue(res_llm.was_translated)
+            self.assertFalse(res_llm.was_reverted)
+            self.assertFalse(res_llm.truncated)
+            self.assertEqual(res_llm.text, "こんにちは世界")
+            self.assertEqual(res_llm.verdict, Verdict.VERIFIED_OK)
+
+
 if __name__ == "__main__":
     unittest.main()

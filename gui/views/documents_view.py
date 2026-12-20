@@ -931,7 +931,8 @@ class DocumentsView(ctk.CTkFrame):
                         m, s = divmod(secs, 60)
                         elapsed = f" ({m:02d}:{s:02d})"
 
-                    stats = getattr(job, "result", None) or {}
+                    raw_result = getattr(job, "result", None)
+                    stats = raw_result if isinstance(raw_result, dict) else {}
                     reverted = stats.get("reverted", 0)
                     skipped = stats.get("skipped", 0)
                     translated = stats.get("translated", 0)
@@ -1003,8 +1004,14 @@ class DocumentsView(ctk.CTkFrame):
                 if os.path.exists(job.review_log_path) and os.path.getsize(job.review_log_path) > 0:
                     if job.review_log_path not in self._completed_review_logs:
                         self._completed_review_logs.append(job.review_log_path)
-            report_path = (getattr(job, "result", None) or {}).get("report_path")
-            if report_path and os.path.exists(report_path) and os.path.getsize(report_path) > 0:
+            raw_result = getattr(job, "result", None)
+            report_path = raw_result.get("report_path") if isinstance(raw_result, dict) else None
+            if (
+                isinstance(report_path, (str, os.PathLike))
+                and report_path
+                and os.path.exists(report_path)
+                and os.path.getsize(report_path) > 0
+            ):
                 if not self._last_review_log:
                     self._last_review_log = report_path
                 if report_path not in self._completed_review_logs:

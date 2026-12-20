@@ -102,6 +102,24 @@ def supports_nmt_batch(engine: Any) -> bool:
     )
 
 
+def _get_backend_meta(backend: Any) -> dict[str, Any]:
+    """Returns backend.last_meta only when it is a real dict (guards mocked backends)."""
+    meta = getattr(backend, "last_meta", None)
+    return meta if isinstance(meta, dict) else {}
+
+
+def _get_backend_error(backend: Any) -> str:
+    """Returns backend.last_error only when it is a real string (guards mocked backends)."""
+    err = getattr(backend, "last_error", None)
+    return err if isinstance(err, str) else ""
+
+
+def _get_backend_item_metas(backend: Any) -> list[dict[str, Any]]:
+    """Returns backend.last_item_metas only when it is a real list (guards mocked backends)."""
+    metas = getattr(backend, "last_item_metas", None)
+    return metas if isinstance(metas, list) else []
+
+
 def contains_japanese(text: str) -> bool:
     """Detects Hiragana, Katakana (incl. half-width), iteration marks, CJK ideographs (incl. Ext A/B), and era ligatures."""
     return bool(
@@ -1074,8 +1092,8 @@ class TranslationEngine:
 
         if not translated_raw:
             self.failed_this_run.add(key)
-            b_meta = getattr(backend, "last_meta", None) or {}
-            b_err = getattr(backend, "last_error", None) or ""
+            b_meta = _get_backend_meta(backend)
+            b_err = _get_backend_error(backend)
             reason = str(
                 b_meta.get("error_code") or ("OUTPUT_TRUNCATED" if b_meta.get("output_truncated") else "EMPTY_OUTPUT")
             )
@@ -1105,7 +1123,7 @@ class TranslationEngine:
         )
 
         # 6. Full value-based, truncation, placeholder & residual-script audit on FINAL text
-        b_meta = getattr(backend, "last_meta", None) or {}
+        b_meta = _get_backend_meta(backend)
         verdict, issues, truncated = self._audit_translated_output(
             text, final_trans, direction, location_id, backend_meta=b_meta, extra_issues=glossary_issues
         )
@@ -1243,7 +1261,7 @@ class TranslationEngine:
             return results
         total_elapsed = time.time() - t0
         per_item_elapsed = total_elapsed / len(to_batch)
-        item_metas = getattr(backend, "last_item_metas", None) or []
+        item_metas = _get_backend_item_metas(backend)
 
         for idx, (src_text, translated_raw) in enumerate(zip(to_batch, raw_outputs, strict=True)):
             key = hash_text(src_text)
@@ -1252,7 +1270,8 @@ class TranslationEngine:
             final_trans, glossary_issues = self._apply_post_translation_glossary_with_issues(
                 translated_raw, src_text, direction, backend
             )
-            item_meta = item_metas[idx] if idx < len(item_metas) else (getattr(backend, "last_meta", None) or {})
+            raw_item_meta = item_metas[idx] if idx < len(item_metas) else None
+            item_meta = raw_item_meta if isinstance(raw_item_meta, dict) else _get_backend_meta(backend)
             verdict, issues, truncated = self._audit_translated_output(
                 src_text, final_trans, direction, "batch", backend_meta=item_meta, extra_issues=glossary_issues
             )
@@ -1437,8 +1456,8 @@ class TranslationEngine:
             )
 
         # 5. Output validation: strip <think>, check placeholders, then semantic audit after unmasking
-        b_meta = getattr(backend, "last_meta", None) or {}
-        b_err = getattr(backend, "last_error", None) or ""
+        b_meta = _get_backend_meta(backend)
+        b_err = _get_backend_error(backend)
         if translated_masked:
             cleaned_masked, unclosed_think = strip_thinking_tags(translated_masked)
             if unclosed_think or not cleaned_masked:

@@ -15,6 +15,7 @@ import threading
 from collections.abc import Callable
 from typing import Any
 
+from engine.core import supports_nmt_batch
 from engine.errors import ErrorCode, TranslatorError
 from engine.safety_report import SafetyReport
 from engine.value_verifier import Verdict, VerificationIssue
@@ -184,6 +185,21 @@ class DOCXHandler(BaseFormatHandler):
 
             progress_state = {"current": 0, "total": max(1, total_translatable)}
             doc_unique_results: dict = {}
+            if supports_nmt_batch(self.engine):
+                all_texts: list[str] = []
+                p_open = rf"<w:p\b{XML_TAG_ATTRS}(?<!/)>"
+                p_re = re.compile(rf"({p_open})((?:(?!{p_open}).)*?)(</w:p>)", re.DOTALL)
+                for _, fp_item in target_files:
+                    with open(fp_item, encoding="utf-8") as f:
+                        for pm in p_re.finditer(f.read()):
+                            ft, _ = self.extract_paragraph_text_nodes(pm.group(2), tag_prefix="w")
+                            if ft and ft.strip():
+                                all_texts.append(ft)
+                doc_unique_results.update(
+                    self.engine.translate_nmt_batch(
+                        all_texts, direction, review_log_path=review_log_path, log_cb=log_cb
+                    )
+                )
 
             for label, file_path in target_files:
                 if cancel_event and cancel_event.is_set():

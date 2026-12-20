@@ -93,6 +93,15 @@ def is_nmt_mode(mode: Any) -> bool:
     return mode in _NMT_MODES
 
 
+def supports_nmt_batch(engine: Any) -> bool:
+    """True only when `engine` uses TranslationEngine's real translate_chunk (not a mock override)."""
+    return (
+        isinstance(engine, TranslationEngine)
+        and getattr(type(engine), "translate_chunk", None) is TranslationEngine.translate_chunk
+        and is_nmt_mode(getattr(engine, "mode", None))
+    )
+
+
 def contains_japanese(text: str) -> bool:
     """Detects Hiragana, Katakana (incl. half-width), iteration marks, CJK ideographs (incl. Ext A/B), and era ligatures."""
     return bool(
@@ -1164,6 +1173,117 @@ class TranslationEngine:
             issues=issues,
             truncated=truncated,
         )
+
+    def translate_nmt_batch(
+        self,
+        texts: list[str],
+        direction: str,
+        review_log_path: str | None = None,
+        log_cb: Callable[[str], None] | None = None,
+    ) -> dict[str, TranslationResult]:
+        """
+        Pre-translates unique single-line short NMT strings (<=180 chars) via a single
+        sorted `backend.translate_batch` call, then applies the exact same post-glossary,
+        value verification, privacy-safe logging, and cache rules per item.
+        Returns a mapping of source_text -> TranslationResult for items translated in batch.
+        """
+        if not texts or not is_nmt_mode(self.mode):
+            return {}
+        backend = self.get_backend()
+        if not hasattr(backend, "translate_batch"):
+            return {}
+        if not backend.is_ready(direction):
+            return {}
+
+        mode_str = self.mode.value if isinstance(self.mode, TranslationMode) else str(self.mode)
+        fp = self._cache_fingerprint(None)
+        dir_cache = self._get_direction_cache(direction, None)
+        backend_name = getattr(backend, "name", "nmt")
+
+        results: dict[str, TranslationResult] = {}
+        to_batch: list[str] = []
+        seen: set[str] = set()
+        for t in texts:
+            if not t or t in seen or "\n" in t or len(t) > 180 or not should_translate(t, direction):
+                continue
+            seen.add(t)
+            key = hash_text(t)
+            cached_trans = self._cache_mgr.get(key=key, direction=direction, fingerprint=fp, mode=mode_str)
+            if cached_trans is None and key in dir_cache:
+                cached_trans = dir_cache[key]
+            if cached_trans is not None:
+                c_verdict, c_issues, c_trunc = self._audit_translated_output(t, cached_trans, direction, "batch")
+                if c_verdict != Verdict.DEFINITE_MISMATCH:
+                    self._record_cache_access(direction, None, key)
+                    results[t] = TranslationResult(
+                        text=cached_trans,
+                        was_translated=True,
+                        was_reverted=False,
+                        elapsed=0.0,
+                        source_backend="cache",
+                        verdict=c_verdict,
+                        issues=c_issues,
+                        truncated=c_trunc,
+                    )
+                    continue
+                self._cache_mgr.delete(key=key, direction=direction, fingerprint=fp, mode=mode_str)
+                dir_cache.pop(key, None)
+            if key not in self.failed_this_run:
+                to_batch.append(t)
+
+        if not to_batch:
+            return results
+
+        t0 = time.time()
+        try:
+            raw_outputs = backend.translate_batch(to_batch, direction=direction, log_cb=log_cb)
+        except Exception:
+            return results
+        if len(raw_outputs) != len(to_batch):
+            return results
+        total_elapsed = time.time() - t0
+        per_item_elapsed = total_elapsed / len(to_batch)
+        item_metas = getattr(backend, "last_item_metas", None) or []
+
+        for idx, (src_text, translated_raw) in enumerate(zip(to_batch, raw_outputs, strict=True)):
+            key = hash_text(src_text)
+            if not translated_raw:
+                continue
+            final_trans, glossary_issues = self._apply_post_translation_glossary_with_issues(
+                translated_raw, src_text, direction, backend
+            )
+            item_meta = item_metas[idx] if idx < len(item_metas) else (getattr(backend, "last_meta", None) or {})
+            verdict, issues, truncated = self._audit_translated_output(
+                src_text, final_trans, direction, "batch", backend_meta=item_meta, extra_issues=glossary_issues
+            )
+            if verdict == Verdict.DEFINITE_MISMATCH:
+                self.failed_this_run.add(key)
+                results[src_text] = TranslationResult(
+                    text=src_text,
+                    was_translated=False,
+                    was_reverted=True,
+                    elapsed=per_item_elapsed,
+                    source_backend=backend_name,
+                    verdict=verdict,
+                    issues=issues,
+                    truncated=truncated,
+                )
+            else:
+                if verdict == Verdict.VERIFIED_OK:
+                    self._cache_mgr.put(key=key, direction=direction, fingerprint=fp, value=final_trans, mode=mode_str)
+                    dir_cache[key] = final_trans
+                    self._record_cache_access(direction, None, key)
+                results[src_text] = TranslationResult(
+                    text=final_trans,
+                    was_translated=True,
+                    was_reverted=False,
+                    elapsed=per_item_elapsed,
+                    source_backend=backend_name,
+                    verdict=verdict,
+                    issues=issues,
+                    truncated=truncated,
+                )
+        return results
 
     def _translate_chunk_llm(
         self,

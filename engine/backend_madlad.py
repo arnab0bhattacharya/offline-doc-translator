@@ -435,13 +435,20 @@ class MADLADBackend(TranslationBackend):
         )
 
         translated_texts = [""] * len(texts)
+        item_metas: list[dict[str, bool]] = [{"input_truncated": False, "output_truncated": False} for _ in texts]
         for orig_idx, res in zip(order, step_results, strict=True):
             hyp = res.hypotheses[0]
-            if len(hyp) >= max_decoding_length:
+            in_trunc = len(tokenized_batch[orig_idx]) > max_input_length
+            out_trunc = len(hyp) >= max_decoding_length
+            if in_trunc:
+                self.last_meta["input_truncated"] = True
+            if out_trunc:
                 self.last_meta["output_truncated"] = True
+            item_metas[orig_idx] = {"input_truncated": in_trunc, "output_truncated": out_trunc}
             # Strip eos/bos if present
             cleaned_pieces = [p for p in hyp if p not in ("<s>", "</s>")]
             decoded = sp.decode_pieces(cleaned_pieces)
             translated_texts[orig_idx] = decoded.strip()
 
+        self.last_item_metas = item_metas
         return translated_texts

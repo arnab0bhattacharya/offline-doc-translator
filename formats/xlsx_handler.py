@@ -23,6 +23,7 @@ from engine.core import (
     hash_text,
     is_nmt_mode,
     should_translate,
+    supports_nmt_batch,
     unescape_xml,
 )
 from engine.errors import ErrorCode, TranslatorError
@@ -413,6 +414,12 @@ class XLSXHandler(BaseFormatHandler):
 
             progress_state = {"current": 0, "total": max(1, total_translatable)}
             doc_unique_results: dict[str, TranslationResult] = {}
+            if supports_nmt_batch(self.engine):
+                doc_unique_results.update(
+                    self.engine.translate_nmt_batch(
+                        shared_strings, direction, review_log_path=review_log_path, log_cb=log_cb
+                    )
+                )
 
             # 2. Process worksheets with live cell updates
             for filename in sheet_files:

@@ -15,6 +15,7 @@ import threading
 from collections.abc import Callable
 from typing import Any
 
+from engine.core import supports_nmt_batch
 from engine.errors import ErrorCode, TranslatorError
 from engine.safety_report import SafetyReport
 from engine.value_verifier import Verdict, VerificationIssue
@@ -203,6 +204,23 @@ class PPTXHandler(BaseFormatHandler):
 
             progress_state = {"current": 0, "total": max(1, total_translatable)}
             doc_unique_results: dict = {}
+            if supports_nmt_batch(self.engine):
+                all_texts: list[str] = []
+                fld_re = re.compile(rf"<a:fld\b{XML_TAG_ATTRS}>.*?</a:fld>", re.DOTALL)
+                p_open = rf"<a:p\b{XML_TAG_ATTRS}(?<!/)>"
+                p_re = re.compile(rf"({p_open})((?:(?!{p_open}).)*?)(</a:p>)", re.DOTALL)
+                for fn_item in slide_files:
+                    with open(os.path.join(slides_path, fn_item), encoding="utf-8") as f:
+                        cleaned_s = fld_re.sub("", f.read())
+                        for pm in p_re.finditer(cleaned_s):
+                            ft, _ = self.extract_paragraph_text_nodes(pm.group(2), tag_prefix="a")
+                            if ft and ft.strip():
+                                all_texts.append(ft)
+                doc_unique_results.update(
+                    self.engine.translate_nmt_batch(
+                        all_texts, direction, review_log_path=review_log_path, log_cb=log_cb
+                    )
+                )
 
             for idx, filename in enumerate(slide_files):
                 if cancel_event and cancel_event.is_set():

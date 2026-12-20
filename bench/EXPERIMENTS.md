@@ -89,6 +89,55 @@
    - Achieved **`3.52×`** (`0.190 → 0.054 s/doc`, `1.14 → 0.32–0.33 s` total, `0.18%` diff, zero error regressions).
    - `FakeBenchmarkBackend` only exposes `translate()` (not `translate_batch()`) and calls `time.sleep(0.002)` per call. With `70` unique strings across 6 docs (`35` public + `35` held-out), the **sleep floor alone is `70 × 0.002 s = 0.140 s` = `0.0233 s/doc`** — `23%` above the `0.019 s/doc` target even with zero app overhead.
    - The remaining `~0.031 s/doc` (`~0.185 s` total) is real OOXML ZIP extract/pack, `lxml` parsing, `part_inventory` skipped-part scanning, `detect_mixed_run_formatting`, `value_verifier`, `SafetyReport` JSON, and encrypted cache save (`json.dump` + Fernet).
-3. **Real MADLAD-400 3B (`madlad400-3b-ct2-int8`): not installed locally.**
-   - Exp 1 (`2.89×` fewer calls on public), Exp 2 (cross-context cache reuse), Exp 3 (`-12.4%` padding tokens via sorted batches), Exp 4 (`202 → 6` `/api/ps` calls), and Exp 5 (physical-core thread cap) are all in place and verified synthetically/by unit tests; actual CTranslate2 wall-clock speedup must be measured on a host with `madlad400-3b-ct2-int8` installed.
+3. **Real MADLAD-400 3B (`madlad400-3b-ct2-int8`): NOW INSTALLED & MEASURED (see Section below).**
+
+---
+
+## Real MADLAD-400 3B Installation & Wall-Clock Measurements
+
+Installed into `~/.offline-translator/models/madlad400-3b-ct2-int8` (`2,822.98 MB` / `2.76 GiB`, revision `aa32bbdeba7880eff2096ec044cb155a340a9400`) via `download_madlad_model()`, with exact byte sizes and SHA-256 checksums verified (`INTEGRITY: (True, [])`). Runtime deps (`ctranslate2==4.8.1`, `sentencepiece==0.2.3`) installed in scratch venv `/tmp/odt_madlad_venv` (`cp314` wheels).
+
+- **`tests/test_madlad_backend.py` with real CTranslate2:** **`32/32` PASS (`0.222 s`)**, including `test_backend_readiness_enforces_exact_sizes`.
+- **Real smoke-test errors caught immediately by `engine/value_verifier.py`:**
+  - `売上は3億円から5億円に減少しました。` → MADLAD emitted `'Sales decreased from 300 million yen to 500 billion yen.'` (**1,000× scale error!**) — caught & reverted.
+  - `令和6年4月1日に承認済みです。` → MADLAD emitted `'It was approved on April 1, 2006.'` (**18-year era error!**) — caught & reverted.
+  - Cold single call: `4.63 s`; warm single call: `2.07 s`.
+
+### A. Real `bench/run.py --engine madlad --require-real --suite public --repeats 2`
+
+| Run | `sec/doc` | Total (3 public docs) | TTFR | Peak RSS | Model Calls | `wrong_number_values` | `untranslated_text` (`skip` / `log` / `silent`) | `cut_off_output` | `lost_formatting` | `privacy_ok` |
+| :-: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| #1 (pre-`translate_nmt_batch`) | `34.791 s` | `104.37 s` | `4.189 s` | `3,233.0 MB` | `35` *(was `101`)* | `0` | `35` (`24` / `11` / **`0`**) | `0` | `1` | `True` |
+| #2 (pre-`translate_nmt_batch`) | `33.988 s` | `101.96 s` | `2.793 s` | `3,236.1 MB` | `35` | `0` | `35` (`24` / `11` / **`0`**) | `0` | `1` | `True` |
+| #1 (with `translate_nmt_batch`)* | `34.047 s` | `102.14 s` | `3.410 s` | `3,232.7 MB` | `35` | `0` | `35` (`24` / `11` / **`0`**) | `0` | `1` | `True` |
+| #2 (with `translate_nmt_batch`)* | `33.928 s` | `101.78 s` | `2.728 s` | `3,237.0 MB` | `35` | `0` | `35` (`24` / `11` / **`0`**) | `0` | `1` | `True` |
+
+*\*`bench/runner.py`'s `CountingBackendProxy` does not expose `translate_batch`, so `bench/run.py` falls back to single calls without modifying `bench/`. See Section C for unwrapped production `execute_translation` timing.*
+
+### B. Real CTranslate2 Thread Sweep & Batching Comparison (`32` unique public strings, 4C/8T Ryzen 3 5300U)
+
+| Test | Wall Time | Comparison |
+| :--- | :---: | :--- |
+| `intra_threads=2` (8-item sorted batch) | `10.79 s` | Slowest |
+| **`intra_threads=4` (physical cores — Exp 5 default)** | **`7.08 s`** | **Fastest** |
+| `intra_threads=6` *(old default)* | `7.29 s` | `+3.0%` slower |
+| `intra_threads=8` *(all logical threads)* | `7.13 s` | `+0.7%` slower |
+| `single` × `32` (`intra_threads=4`) | `89.06 s` | Baseline |
+| `unsorted_batch16` (`intra_threads=4`) | `35.42 s` | **`2.51×` faster** than single |
+| **`sorted_batch16` (`intra_threads=4`)** | **`35.35 s`** | **`2.52×` faster** than single (`1.00×` vs unsorted; CTranslate2 also sorts internally within `examples` batches) |
+
+### C. Real Production `execute_translation` (Unwrapped `MADLADBackend` + `translate_nmt_batch`)
+
+Executed directly on the 3 public docs (`CachePolicy.MEMORY_ONLY`, includes 3 cold model loads):
+
+| Public Document | Wall Time | Translated | Reverted | Warnings | Truncated | Style Flattened | Skipped Parts |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `fy_financial_report_ja.xlsx` *(86 cells)* | **`11.43 s`** | `84` | `2` | `17` | `0` | `0` | `3` |
+| `q4_executive_deck_ja.pptx` | `19.84 s` | `2` | `3` | `9` | `0` | `0` | `3` |
+| `sop_contract_ja.docx` | `27.28 s` | `4` | `6` | `13` | `0` | `1` | `1` |
+| **Total (3 docs)** | **`58.55 s` (`19.52 s/doc`)** | **`90`** | **`11`** | `39` | **`0`** | `1` | `7` |
+
+- **`1.76×` faster end-to-end** than unbatched `bench/run.py` (`101.96–104.37 s` → **`58.55 s`**), with exact revert-count parity (`11` reverted in both)!
+- Peak RSS on MADLAD-400 3B is **`3.23 GB`** (`~2×–2.6×` higher than Ollama `exaone4.0:1.2b` at `1.26 GB`), important to track against the 8 GB office laptop floor in `GOALS.md`.
+
 

@@ -14,6 +14,7 @@ Architectural Guarantees:
 
 import gc
 import os
+import re
 import time
 from collections.abc import Callable
 from typing import Any
@@ -72,6 +73,53 @@ def detect_hardware() -> tuple[str, str, str]:
     cpu_cores = os.cpu_count() or 4
     threads = calculate_optimal_cpu_threads(logical_threads=cpu_cores)
     return "cpu", "int8", f"CPU Execution (Allocated {threads} of {cpu_cores} threads to preserve RAM stability)"
+
+
+def split_for_nmt_limit(text: str, max_chars: int = 180) -> list[str]:
+    """
+    Splits long paragraphs on sentence/clause boundaries before NMT decoding so
+    segments stay well under MADLAD's 256-token output cap.
+    Joining the returned list reproduces the original text losslessly.
+    """
+    if len(text) <= max_chars:
+        return [text]
+
+    # Primary split on sentence terminators (keep delimiter attached)
+    parts = re.findall(r"[^。！？.!?\n]+[。！？.!?\n]*|\n+", text)
+    if not parts:
+        parts = [text]
+
+    chunks: list[str] = []
+    current = ""
+    for part in parts:
+        if len(part) > max_chars:
+            if current:
+                chunks.append(current)
+                current = ""
+            # Secondary split on commas/semicolons/spaces
+            sub_parts = re.findall(r"[^、,;；\s]+[、,;；\s]*|\s+", part)
+            sub_cur = ""
+            for sp in sub_parts:
+                if len(sp) > max_chars:
+                    if sub_cur:
+                        chunks.append(sub_cur)
+                        sub_cur = ""
+                    chunks.extend(sp[i : i + max_chars] for i in range(0, len(sp), max_chars))
+                elif len(sub_cur) + len(sp) <= max_chars:
+                    sub_cur += sp
+                else:
+                    chunks.append(sub_cur)
+                    sub_cur = sp
+            if sub_cur:
+                chunks.append(sub_cur)
+        elif len(current) + len(part) <= max_chars:
+            current += part
+        else:
+            chunks.append(current)
+            current = part
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 class MADLADBackend(TranslationBackend):
@@ -284,6 +332,7 @@ class MADLADBackend(TranslationBackend):
             return text
 
         if "\n" in text:
+            self.last_meta = {}
             lines = text.split("\n")
             non_empty_indices = [i for i, line in enumerate(lines) if line.strip()]
             if not non_empty_indices:
@@ -291,11 +340,36 @@ class MADLADBackend(TranslationBackend):
 
             non_empty_texts = [lines[i] for i in non_empty_indices]
             translated_lines = self.translate_batch(non_empty_texts, direction=direction, log_cb=log_cb)
+            if len(translated_lines) != len(non_empty_indices):
+                # Fall back to translating each non-empty line independently instead of dropping lines.
+                fallback_lines: list[str] = []
+                for line_text in non_empty_texts:
+                    one = self.translate_batch([line_text], direction=direction, log_cb=log_cb)
+                    if len(one) == 1:
+                        fallback_lines.append(one[0])
+                    else:
+                        self.last_meta["line_split_mismatch"] = True
+                        fallback_lines.append(line_text)
+                translated_lines = fallback_lines
 
             result_lines = list(lines)
-            for idx, trans in zip(non_empty_indices, translated_lines, strict=False):
+            for idx, trans in zip(non_empty_indices, translated_lines, strict=True):
                 result_lines[idx] = trans
             return "\n".join(result_lines)
+
+        # Pre-split long single-line paragraphs before hitting the 256-token output cap
+        segments = split_for_nmt_limit(text, max_chars=180)
+        if len(segments) > 1:
+            non_ws_idx = [i for i, seg in enumerate(segments) if seg.strip()]
+            non_ws_segs = [segments[i] for i in non_ws_idx]
+            translated_segs = self.translate_batch(non_ws_segs, direction=direction, log_cb=log_cb)
+            if len(translated_segs) != len(non_ws_idx):
+                self.last_meta["line_split_mismatch"] = True
+                return text
+            out_segs = list(segments)
+            for idx, trans in zip(non_ws_idx, translated_segs, strict=True):
+                out_segs[idx] = trans
+            return " ".join(s.strip() for s in out_segs if s.strip()) if direction == "ja2en" else "".join(out_segs)
 
         results = self.translate_batch([text], direction=direction, log_cb=log_cb)
         return results[0] if results else text
@@ -310,7 +384,9 @@ class MADLADBackend(TranslationBackend):
         Translates a batch of texts using CTranslate2 vectorization.
         Prepares token inputs formatted as: <2{tgt_lang}> {text} </s>
         Enforces anti-repetition penalty and n-gram blocking to prevent hallucination loops.
+        Detects input truncation (>1024 tokens) and output truncation (hit max_decoding_length).
         """
+        self.last_meta = {"input_truncated": False, "output_truncated": False}
         if not texts:
             return []
 
@@ -326,6 +402,9 @@ class MADLADBackend(TranslationBackend):
         sp = self._sp_processor
         translator = self._translator
 
+        max_input_length = 1024
+        max_decoding_length = 256
+
         tgt_tag = f"<2{tgt_code}>"
         tokenized_batch = []
         for t in texts:
@@ -333,26 +412,43 @@ class MADLADBackend(TranslationBackend):
             prompt_str = f"{tgt_tag} {t.strip()}"
             pieces = sp.encode_as_pieces(prompt_str)
             pieces.append("</s>")
+            if len(pieces) > max_input_length:
+                self.last_meta["input_truncated"] = True
             tokenized_batch.append(pieces)
+
+        # Sort inputs by tokenized length so CTranslate2 groups similarly sized sequences
+        # together (minimizing attention/KV padding waste), then scatter back to original order.
+        order = sorted(range(len(tokenized_batch)), key=lambda i: len(tokenized_batch[i]))
+        sorted_tokens = [tokenized_batch[i] for i in order]
+        max_batch_size = min(len(sorted_tokens), 16)
 
         beam_size = 1 if self._active_device == "cpu" else 4
         step_results = translator.translate_batch(
-            tokenized_batch,
+            sorted_tokens,
             batch_type="examples",
-            max_batch_size=len(texts),
+            max_batch_size=max_batch_size,
             beam_size=beam_size,
             repetition_penalty=1.2,
             no_repeat_ngram_size=3,
-            max_input_length=1024,
-            max_decoding_length=256,
+            max_input_length=max_input_length,
+            max_decoding_length=max_decoding_length,
         )
 
-        translated_texts = []
-        for res in step_results:
+        translated_texts = [""] * len(texts)
+        item_metas: list[dict[str, bool]] = [{"input_truncated": False, "output_truncated": False} for _ in texts]
+        for orig_idx, res in zip(order, step_results, strict=True):
             hyp = res.hypotheses[0]
+            in_trunc = len(tokenized_batch[orig_idx]) > max_input_length
+            out_trunc = len(hyp) >= max_decoding_length
+            if in_trunc:
+                self.last_meta["input_truncated"] = True
+            if out_trunc:
+                self.last_meta["output_truncated"] = True
+            item_metas[orig_idx] = {"input_truncated": in_trunc, "output_truncated": out_trunc}
             # Strip eos/bos if present
             cleaned_pieces = [p for p in hyp if p not in ("<s>", "</s>")]
             decoded = sp.decode_pieces(cleaned_pieces)
-            translated_texts.append(decoded.strip())
+            translated_texts[orig_idx] = decoded.strip()
 
+        self.last_item_metas = item_metas
         return translated_texts

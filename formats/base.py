@@ -16,13 +16,18 @@ from typing import TYPE_CHECKING, Any
 
 from engine.core import (
     TranslationResult,
+    contains_japanese,
+    contains_latin,
     hash_text,
+    is_nmt_mode,
     should_translate,
     unescape_xml,
 )
 from engine.errors import ErrorCode, TranslatorError
+from engine.safety_report import SafetyReport
 from engine.security_policy import DEFAULT_POLICY, DocumentSecurityPolicy
-from formats.xml_utils import mutate_paragraph_text_nodes_lxml
+from engine.value_verifier import Verdict, VerificationIssue
+from formats.xml_utils import detect_mixed_run_formatting, mutate_paragraph_text_nodes_lxml
 
 if TYPE_CHECKING:
     from engine.core import TranslationEngine
@@ -317,6 +322,8 @@ class BaseFormatHandler(ABC):
         recent_paragraphs: list[str] | None = None,
         cancel_event: threading.Event | None = None,
         extra_nsmap: dict[str, str] | None = None,
+        safety_report: SafetyReport | None = None,
+        doc_unique_results: dict[str, TranslationResult] | None = None,
     ) -> str | None:
         """
         Shared logic for translating and replacing text units within an OOXML paragraph:
@@ -349,6 +356,22 @@ class BaseFormatHandler(ABC):
 
         if not should_translate(full_text, direction):
             stats["skipped"] += 1
+            if direction == "en2ja" and contains_latin(full_text) and contains_japanese(full_text):
+                stats["mixed_skipped"] = stats.get("mixed_skipped", 0) + 1
+                if safety_report is not None:
+                    safety_report.record_issue(
+                        VerificationIssue(
+                            code="MIXED_LANG_SKIPPED",
+                            severity=Verdict.NEEDS_CHECK,
+                            expected="translated_mixed_text",
+                            found="skipped_mixed_en_ja",
+                            message="Mixed English+Japanese paragraph skipped in en2ja mode.",
+                            location=part_name,
+                        ),
+                        location=part_name,
+                        chunk_id=hash_text(full_text)[:8],
+                        source_text=full_text,
+                    )
             if recent_paragraphs is not None:
                 recent_paragraphs.append(full_text.strip())
                 if len(recent_paragraphs) > 2:
@@ -368,20 +391,46 @@ class BaseFormatHandler(ABC):
         context_str = context(full_text) if callable(context) else context
         chunk_id = hash_text(full_text)[:8]
 
-        result = self.engine.translate_chunk(
-            text=full_text,
-            direction=direction,
-            context=context_str,
-            location_id=part_name,
-            chunk_id=chunk_id,
-            review_log_path=review_log_path,
-            log_cb=log_cb,
-        )
-        if isinstance(result, tuple):
-            result = TranslationResult(*result)
+        use_unique_memo = doc_unique_results is not None and is_nmt_mode(getattr(self.engine, "mode", None))
+        if use_unique_memo and full_text in doc_unique_results:
+            result = doc_unique_results[full_text]
+            if result.was_reverted and review_log_path:
+                self.engine.log_needs_review(
+                    review_log_path,
+                    part_name,
+                    chunk_id,
+                    full_text,
+                    hash_text(full_text),
+                    reason_code=result.issues[0].code if getattr(result, "issues", None) else "TRANSLATION_FAILED",
+                    severity=result.verdict.value if hasattr(result, "verdict") else "",
+                )
+        else:
+            result = self.engine.translate_chunk(
+                text=full_text,
+                direction=direction,
+                context=context_str,
+                location_id=part_name,
+                chunk_id=chunk_id,
+                review_log_path=review_log_path,
+                log_cb=log_cb,
+            )
+            if isinstance(result, tuple):
+                result = TranslationResult(*result)
+            if use_unique_memo:
+                doc_unique_results[full_text] = result
 
         if cancel_event and cancel_event.is_set():
             raise TranslatorError(ErrorCode.E09, detail="Translation cancelled by user.")
+
+        res_issues = getattr(result, "issues", None) or []
+        if safety_report is not None and res_issues:
+            for issue in res_issues:
+                safety_report.record_issue(
+                    issue,
+                    location=part_name,
+                    chunk_id=chunk_id,
+                    source_text=full_text,
+                )
 
         if result.was_reverted:
             stats["reverted"] += 1
@@ -398,6 +447,16 @@ class BaseFormatHandler(ABC):
                 recent_paragraphs.append(result.text.strip())
                 if len(recent_paragraphs) > 2:
                     recent_paragraphs.pop(0)
+
+            style_count = detect_mixed_run_formatting(
+                p_content=p_content,
+                tag_prefix=tag_prefix,
+                extra_nsmap=extra_nsmap,
+            )
+            if style_count > 1:
+                stats["formatting_flattened"] = stats.get("formatting_flattened", 0) + 1
+                if safety_report is not None:
+                    safety_report.record_formatting_flattened(part_name, style_count)
 
             # Primary and exclusive safe path: lxml DOM mutation with complete namespace awareness
             dom_mutated = mutate_paragraph_text_nodes_lxml(

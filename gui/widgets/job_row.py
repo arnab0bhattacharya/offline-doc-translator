@@ -218,18 +218,31 @@ class JobRow(ctk.CTkFrame):
 
     def _handle_open_review(self):
         target = self._review_log_path
-        if not target or not os.path.exists(target):
-            messagebox.showinfo("No Review Log", "No review log was generated for this job.")
-            return
-        try:
-            open_file_in_os(target)
-        except Exception as e:
-            messagebox.showerror("Cannot Open Review Log", str(e))
+        report_target = getattr(self, "_report_path", "")
+        opened = False
+        for path in (target, report_target):
+            if isinstance(path, (str, os.PathLike)) and path and os.path.exists(path):
+                try:
+                    open_file_in_os(path)
+                    opened = True
+                except Exception as e:
+                    messagebox.showerror("Cannot Open Review Report", str(e))
+                    return
+        if not opened:
+            messagebox.showinfo("No Review Report", "No review log or report was generated for this job.")
 
     def update_job(self, job: TranslationJob) -> None:
         """Applies updated status, progress, and error display for the job."""
         self._output_path = getattr(job, "output_path", "") or self._output_path
         self._review_log_path = getattr(job, "review_log_path", "") or self._review_log_path
+        raw_result = getattr(job, "result", None)
+        res_report = raw_result.get("report_path") if isinstance(raw_result, dict) else None
+        prev_report = getattr(self, "_report_path", "")
+        self._report_path = (
+            res_report
+            if isinstance(res_report, (str, os.PathLike)) and res_report
+            else (prev_report if isinstance(prev_report, (str, os.PathLike)) else "")
+        )
 
         pct = job.progress / 100.0
         self.progress_bar.set(pct)
@@ -279,24 +292,42 @@ class JobRow(ctk.CTkFrame):
                 m, s = divmod(secs, 60)
                 elapsed = f" ({m:02d}:{s:02d})"
 
-            stats = getattr(job, "result", None) or {}
+            stats = raw_result if isinstance(raw_result, dict) else {}
             reverted = stats.get("reverted", 0)
             skipped = stats.get("skipped", 0)
             translated = stats.get("translated", 0)
+            warnings = stats.get("warnings", 0)
+            truncated = stats.get("truncated", 0)
+            flattened = stats.get("formatting_flattened", 0)
+            skipped_parts = len(stats.get("skipped_parts") or [])
+            has_attention = bool(reverted or warnings or truncated or flattened or skipped_parts)
 
             suffix_parts = []
             if reverted > 0:
                 suffix_parts.append(f"⚠ {reverted} reverted")
+            if warnings > 0:
+                suffix_parts.append(f"{warnings} warnings")
+            if truncated > 0:
+                suffix_parts.append(f"{truncated} cut-off")
+            if flattened > 0:
+                suffix_parts.append(f"{flattened} style flattened")
+            if skipped_parts > 0:
+                suffix_parts.append(f"{skipped_parts} skipped parts")
             if skipped > 0:
                 suffix_parts.append(f"{skipped} skipped")
             suffix = f" — {', '.join(suffix_parts)}" if suffix_parts else ""
 
             if "translated" in stats:
-                status_text = f"✅ Done{elapsed} — {translated} translated{suffix}"
+                prefix = "⚠ Done with issues" if has_attention else "✅ Done"
+                status_text = f"{prefix}{elapsed} — {translated} translated{suffix}"
             else:
                 status_text = f"✅ Done{elapsed}"
 
-            self.st_label.configure(text=status_text, text_color=THEME["success"], cursor="")
+            self.st_label.configure(
+                text=status_text,
+                text_color=THEME["warning"] if has_attention else THEME["success"],
+                cursor="",
+            )
             self.st_label.unbind("<Button-1>")
             self.progress_bar.set(1.0)
 
@@ -307,11 +338,20 @@ class JobRow(ctk.CTkFrame):
             if hasattr(self, "open_file_button"):
                 self.open_file_button.pack(side="left", padx=2)
                 self.open_folder_button.pack(side="left", padx=2)
-                if (
-                    self._review_log_path
+                has_review_file = (
+                    isinstance(self._review_log_path, (str, os.PathLike))
+                    and bool(self._review_log_path)
                     and os.path.exists(self._review_log_path)
                     and os.path.getsize(self._review_log_path) > 0
-                ):
+                )
+                report_path = getattr(self, "_report_path", "")
+                has_report_file = (
+                    isinstance(report_path, (str, os.PathLike))
+                    and bool(report_path)
+                    and os.path.exists(report_path)
+                    and os.path.getsize(report_path) > 0
+                )
+                if has_review_file or has_report_file:
                     self.review_button.pack(side="left", padx=2)
                 else:
                     self.review_button.pack_forget()

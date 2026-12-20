@@ -29,7 +29,7 @@ if hasattr(sys.stdout, "reconfigure"):
     except Exception:
         pass
 
-SOURCE_DIRS = ["engine/", "formats/", "gui/", "tests/", "main.py"]
+SOURCE_DIRS = ["engine/", "formats/", "gui/", "tests/", "bench/", "main.py"]
 overall_exit = 0
 
 
@@ -75,7 +75,12 @@ run_tool("Ruff format", fmt_cmd)
 section("Bandit — Security Analysis")
 bandit_cmd = [
     sys.executable, "-m", "bandit",
-    "-r", "engine/", "formats/", "gui/", "main.py",
+    "-r",
+    "engine/",
+    "formats/",
+    "gui/",
+    "bench/",
+    "main.py",
     "-c", "pyproject.toml",
     "-q",  # Quiet — only show findings
 ]

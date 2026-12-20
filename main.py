@@ -144,11 +144,23 @@ def run_cli(
         print(f" Reverted / Review : {stats.get('reverted', 0)}")
         print(f" Skipped (Untrans) : {stats.get('skipped', 0)}")
         print(f" Total Evaluated   : {stats.get('total', 0)}")
+        print(f" Warnings          : {stats.get('warnings', 0)}")
+        print(f" Numbers Flagged   : {stats.get('numbers_flagged', 0)}")
+        print(f" Cut-off/Truncated : {stats.get('truncated', 0)}")
+        print(f" Untranslated Leak : {stats.get('untranslated_leaks', 0)}")
+        print(f" Mixed-Lang Skip   : {stats.get('mixed_skipped', 0)}")
+        print(f" Style Flattened   : {stats.get('formatting_flattened', 0)}")
+        print(f" Skipped Doc Parts : {len(stats.get('skipped_parts') or [])}")
         print(f" Output Saved to   : {output_path}")
 
+        report_path = stats.get("report_path")
         if os.path.exists(review_log_path) and os.path.getsize(review_log_path) > 0:
-            print("\n[!] Notice [E06]: Some items failed validation and were kept in original language.")
-            print(f"    See '{review_log_path}' for the full audit log.")
+            print("\n[!] Notice [E06]: Some items failed validation or need review.")
+            print(f"    See '{review_log_path}' for the review log.")
+        if report_path and os.path.exists(report_path):
+            print(f"    See '{report_path}' for the full safety report.")
+        elif not (os.path.exists(review_log_path) and os.path.getsize(review_log_path) > 0):
+            print("\n[OK] No issues detected in translated parts (0 skipped parts).")
         print("=======================================================\n")
 
     except TranslatorError as terr:
@@ -173,9 +185,9 @@ def main():
         sys.stderr = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
 
     parser = argparse.ArgumentParser(
-        description="Offline Document Translator (PPTX, XLSX, DOCX, PDF) powered by Local NMT + Local LLMs."
+        description="Offline Document Translator (PPTX, XLSX, DOCX) powered by Local NMT + Local LLMs."
     )
-    parser.add_argument("--input", help="Source document path (.pptx, .xlsx, .docx, .pdf)")
+    parser.add_argument("--input", help="Source document path (.pptx, .xlsx, .docx; PDF is currently disabled)")
     parser.add_argument("--output", help="Output path. Defaults to '<input>_<direction>.<ext>'")
     parser.add_argument("--direction", choices=DIRECTIONS, help="Translation direction: ja2en or en2ja")
     parser.add_argument(

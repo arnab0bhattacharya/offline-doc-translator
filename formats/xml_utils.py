@@ -182,6 +182,73 @@ def serialize_xml_safely(
     return etree.tostring(elem, encoding="unicode")
 
 
+def detect_mixed_run_formatting(
+    p_content: str,
+    tag_prefix: str,
+    extra_nsmap: dict[str, str] | None = None,
+) -> int:
+    """
+    Counts distinct inline run formatting signatures inside a paragraph fragment
+    (<w:r>/<a:r> containing non-empty text). Returns >1 when flattening all runs
+    into the first <t> node would lose inline bold, italic, or color emphasis.
+    """
+    active_nsmap = dict(OOXML_NAMESPACES)
+    if extra_nsmap:
+        active_nsmap.update({pfx: uri for pfx, uri in extra_nsmap.items() if pfx and uri})
+    for pfx in set(re.findall(r"<([a-zA-Z0-9_\-]+):[a-zA-Z0-9_\-]+", p_content)):
+        if pfx not in active_nsmap:
+            active_nsmap[pfx] = f"urn:schemas-fallback:{pfx}"
+    for pfx in set(re.findall(r"\s([a-zA-Z0-9_\-]+):[a-zA-Z0-9_\-]+=", p_content)):
+        if pfx not in active_nsmap:
+            active_nsmap[pfx] = f"urn:schemas-fallback:{pfx}"
+
+    ns_decls = " ".join([f'xmlns:{k}="{v}"' for k, v in active_nsmap.items() if k and v])
+    wrapped = (f"<_wrap {ns_decls}>" + p_content + "</_wrap>").encode("utf-8")
+    try:
+        root = etree.fromstring(wrapped, get_secure_xml_parser())
+    except Exception:
+        return 0
+
+    style_sigs: set[str] = set()
+    for r_elem in root.xpath("./*[local-name()='r']"):
+        t_nodes = r_elem.xpath("./*[local-name()='t']")
+        r_text = "".join(t.text or "" for t in t_nodes)
+        if not r_text:
+            continue
+        rpr_list = r_elem.xpath("./*[local-name()='rPr']")
+        if rpr_list:
+            rpr = rpr_list[0]
+            b_nodes = rpr.xpath("./*[local-name()='b']")
+            is_bold = bool(
+                (
+                    b_nodes
+                    and b_nodes[0].get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val")
+                    not in ("0", "false")
+                )
+                or rpr.get("b") == "1"
+            )
+            i_nodes = rpr.xpath("./*[local-name()='i']")
+            is_italic = bool(
+                (
+                    i_nodes
+                    and i_nodes[0].get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val")
+                    not in ("0", "false")
+                )
+                or rpr.get("i") == "1"
+            )
+            clr_nodes = rpr.xpath(".//*[local-name()='color' or local-name()='srgbClr']")
+            clr = ""
+            if clr_nodes:
+                clr = clr_nodes[0].get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val") or (
+                    clr_nodes[0].get("val") or ""
+                )
+            sig = f"b={int(is_bold)},i={int(is_italic)},c={clr}"
+        else:
+            sig = "plain"
+        style_sigs.add(sig)
+    return len(style_sigs)
+
+
 def mutate_paragraph_text_nodes_lxml(
     p_content: str,
     tag_prefix: str,

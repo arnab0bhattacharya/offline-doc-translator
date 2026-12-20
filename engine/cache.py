@@ -8,6 +8,7 @@ EncryptedFileCache for encrypted-at-rest persistence, and NullCache for ephemera
 
 import base64
 import getpass
+import hashlib
 import json
 import logging
 import os
@@ -40,6 +41,7 @@ except ImportError:
 CACHE_TTL_DAYS = 30
 CACHE_SALT_DEFAULT = b"offline-doc-translator-cache-salt-v1"
 CACHE_SALT_V2 = b"offline-doc-translator-cache-salt-v2"
+_DERIVED_KEY_MEMO: dict[bytes, bytes] = {}
 
 
 class CachePolicy(str, Enum):
@@ -228,6 +230,10 @@ def derive_machine_key(salt: bytes | None = None) -> bytes:
 
     material = ":".join(parts).encode("utf-8")
     effective_salt = salt or CACHE_SALT_V2
+    cache_id = hashlib.sha256(effective_salt + b"\x00" + material).digest()
+    cached_key = _DERIVED_KEY_MEMO.get(cache_id)
+    if cached_key is not None:
+        return cached_key
 
     kdf = PBKDF2HMAC(
         algorithm=hashes.SHA256(),
@@ -235,7 +241,9 @@ def derive_machine_key(salt: bytes | None = None) -> bytes:
         salt=effective_salt,
         iterations=100_000,
     )
-    return base64.urlsafe_b64encode(kdf.derive(material))
+    derived = base64.urlsafe_b64encode(kdf.derive(material))
+    _DERIVED_KEY_MEMO[cache_id] = derived
+    return derived
 
 
 def derive_fernet_key(
@@ -642,15 +650,9 @@ class EncryptedFileCache(JSONFileCache):
             try:
                 key_material = key if key is not None else os.environ.get("TRANSLATION_CACHE_KEY")
                 self._uses_auto_machine_key = key_material is None
-                derived_key = derive_fernet_key(key_material)
-                self.fernet = Fernet(derived_key)
-                if self._uses_auto_machine_key:
-                    try:
-                        legacy_key = derive_legacy_machine_key()
-                        if legacy_key != derived_key:
-                            self._fallback_fernets.append(Fernet(legacy_key))
-                    except Exception:
-                        pass
+                self._derived_key: bytes | None = derive_fernet_key(key_material)
+                self.fernet = Fernet(self._derived_key)
+                self._legacy_fallbacks_loaded = False
             except Exception as e:
                 if not fallback_to_plain:
                     raise
@@ -672,6 +674,14 @@ class EncryptedFileCache(JSONFileCache):
         try:
             return self.fernet.decrypt(raw_bytes), False
         except (InvalidToken, Exception):
+            if self._uses_auto_machine_key and not getattr(self, "_legacy_fallbacks_loaded", True):
+                self._legacy_fallbacks_loaded = True
+                try:
+                    legacy_key = derive_legacy_machine_key()
+                    if legacy_key != getattr(self, "_derived_key", None):
+                        self._fallback_fernets.append(Fernet(legacy_key))
+                except Exception:
+                    pass
             for fb_fernet in self._fallback_fernets:
                 try:
                     return fb_fernet.decrypt(raw_bytes), True

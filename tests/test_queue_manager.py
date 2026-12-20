@@ -406,7 +406,10 @@ def test_job_row_update_job_completed_with_stats():
 
     assert st_lbl.configure.called
     text_val = st_lbl.configure.call_args.kwargs.get("text", "")
-    assert "✅ Done (01:05)" in text_val
+    from gui.theme import THEME
+
+    assert "⚠ Done with issues (01:05)" in text_val
+    assert st_lbl.configure.call_args.kwargs.get("text_color") == THEME["warning"]
     assert "8 translated" in text_val
     assert "⚠ 2 reverted" in text_val
     assert "1 skipped" in text_val

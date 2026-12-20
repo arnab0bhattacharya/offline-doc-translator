@@ -59,6 +59,8 @@ class MockLLMBackend:
         log_cb=None,
     ) -> tuple[str, float]:
         self.received_texts.append(text)
+        if direction == "ja2en" and placeholder_map:
+            return "In [[N0]], [[GLOSSARY_A]] increased by [[N1]].", 0.05
         return text, 0.05
 
 
@@ -236,7 +238,7 @@ class TestNMTCleanPipeline(unittest.TestCase):
 
     def test_machine_translation_mode_receives_unmasked_text(self):
         """Ensures MACHINE_TRANSLATION mode translates clean text and executes smoothly."""
-        mock_backend = MockNMTBackend()
+        mock_backend = MockNMTBackend(mapping={"2024年に売上高は15%増加しました。": "Sales increased by 15% in 2024."})
         with tempfile.TemporaryDirectory() as td:
             cache_file = os.path.join(td, "cache.json")
             glossary = {"売上高": "sales"}

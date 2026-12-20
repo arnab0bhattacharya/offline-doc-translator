@@ -34,6 +34,7 @@ last_glossary.txt
 .pytest_cache/
 .coverage
 htmlcov/
+bench/results/
 
 # Chat review items (private design docs)
 ChatItems/

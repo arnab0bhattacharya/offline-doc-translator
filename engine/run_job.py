@@ -34,6 +34,7 @@ def execute_translation(
     cancel_event: threading.Event | None = None,
     logger: TranslationLogger | None = None,
     cache_policy: CachePolicy | str = CachePolicy.ENCRYPTED_PERSISTENT,
+    on_engine_created: Callable[[TranslationEngine], None] | None = None,
 ) -> dict[str, Any]:
     """
     Runs the full translation pipeline: preflight -> engine -> handler -> translate.
@@ -123,6 +124,8 @@ def execute_translation(
         logger=logger,
     )
     engine.load_cache(direction)
+    if on_engine_created is not None:
+        on_engine_created(engine)
 
     if cancel_event and cancel_event.is_set():
         raise TranslatorError(ErrorCode.E09, detail="Translation cancelled before handler dispatch.")

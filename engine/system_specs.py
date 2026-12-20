@@ -190,14 +190,19 @@ def calculate_optimal_cpu_threads(
     total_ram_gb: float | None = None,
     logical_threads: int | None = None,
     avail_ram_gb: float | None = None,
+    physical_cores: int | None = None,
 ) -> int:
     """
     Dynamically computes the optimal CTranslate2 CPU thread allocation based on host specs.
-    Balances inference parallelism against Intel MKL thread-local memory buffer overhead,
-    prioritizing real-time available RAM headroom to protect against mkl_malloc exhaustion.
+    Balances inference parallelism against Intel MKL thread-local memory buffer overhead and
+    SMT/hyperthreading contention (defaults to physical core count when auto-detecting).
     """
     if logical_threads is None:
-        logical_threads = psutil.cpu_count(logical=True) or 4
+        detected_physical = psutil.cpu_count(logical=False)
+        detected_logical = psutil.cpu_count(logical=True) or 4
+        logical_threads = detected_physical or detected_logical
+    elif physical_cores is not None:
+        logical_threads = min(logical_threads, physical_cores)
 
     if total_ram_gb is None:
         try:

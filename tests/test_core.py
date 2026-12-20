@@ -346,7 +346,7 @@ class TestCoreEngine(unittest.TestCase):
                 return True
 
             def translate_single(self, text, direction):
-                return f"[NMT: {text}]"
+                return "[NMT: This is a test.]"
 
         with tempfile.TemporaryDirectory() as td:
             cache_file = os.path.join(td, "cache.json")

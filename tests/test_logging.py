@@ -201,7 +201,7 @@ class TestEngineStructuredLoggingIntegration(unittest.TestCase):
                 return True
 
             def translate(self, text, direction, **kwargs):
-                return f"[NMT: {text}]", 0.05
+                return "[NMT: This is a test.]", 0.05
 
         test_logger = TranslationLogger(name="engine_test")
         events = []
@@ -278,10 +278,11 @@ class TestEngineStructuredLoggingIntegration(unittest.TestCase):
         )
 
         res = engine.translate_chunk("Total: 500 items", "en2ja", location_id="nmt_chunk")
-        self.assertTrue(res.was_translated)
+        self.assertTrue(res.was_reverted)
+        self.assertFalse(res.was_translated)
         warn_events = [e for e in events if e.level == "warning"]
         self.assertGreaterEqual(len(warn_events), 1)
-        self.assertIn("NMT numeric check: missing ['500']", warn_events[-1].message)
+        self.assertIn("500", warn_events[-1].message)
 
 
 if __name__ == "__main__":

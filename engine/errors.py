@@ -39,7 +39,7 @@ ERROR_MESSAGES = {
     ErrorCode.E04: {
         "title": "Invalid or Corrupt File",
         "message": "Could not read or parse the selected document.",
-        "action": "Check that the file is not password-protected or corrupted, and has a supported extension (.pptx, .xlsx, .docx, .pdf).",
+        "action": "Check that the file is not password-protected or corrupted, and has a supported extension (.pptx, .xlsx, .docx). PDF support is currently disabled.",
     },
     ErrorCode.E05: {
         "title": "File Save Error",
@@ -58,8 +58,8 @@ ERROR_MESSAGES = {
     },
     ErrorCode.E08: {
         "title": "Offline Translation Model Not Ready",
-        "message": "The required local Japanese-English NMT package is not installed or cannot be used.",
-        "action": "Install the required Argos Translate language package, then retry Fast NMT mode.",
+        "message": "The required local MADLAD-400 3B translation model is not installed or cannot be loaded.",
+        "action": "Download/install the local MADLAD-400 3B CTranslate2 model in Settings, then retry Machine Translation mode.",
     },
     ErrorCode.E09: {
         "title": "Translation Cancelled",

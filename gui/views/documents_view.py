@@ -450,7 +450,18 @@ class DocumentsView(ctk.CTkFrame):
         )
         self.open_dir_btn.pack(side="left", padx=(0, 8))
 
-        self.review_btn = None
+        self.review_btn = ctk.CTkButton(
+            bottom_box,
+            text="⚠  Review Log",
+            width=125,
+            height=32,
+            state="disabled",
+            fg_color=THEME["warning"],
+            hover_color=THEME["review_hover"],
+            text_color="#FFFFFF",
+            command=self.view_review_log,
+        )
+        self.review_btn.pack(side="left", padx=(0, 8))
 
         self.log_drawer_btn = ctk.CTkButton(
             bottom_box,
@@ -714,8 +725,10 @@ class DocumentsView(ctk.CTkFrame):
         hit_glossary = is_point_in_widget(self.glossary_drawer, screen_x, screen_y) or is_point_in_widget(
             self.glossary_text, screen_x, screen_y
         )
+        from formats.registry import ENABLED_EXTENSIONS
+
         txt_files = [f for f in files if f.lower().endswith((".txt", ".csv"))]
-        doc_files = [f for f in files if os.path.splitext(f.lower())[1] in [".docx", ".pptx", ".xlsx", ".pdf"]]
+        doc_files = [f for f in files if os.path.splitext(f.lower())[1] in ENABLED_EXTENSIONS]
 
         if hit_glossary or (txt_files and not doc_files):
             target = txt_files[0] if txt_files else files[0]
@@ -726,13 +739,13 @@ class DocumentsView(ctk.CTkFrame):
             self._browse_folder_path(files[0])
 
     def _browse_folder_path(self, folder_path: str):
-        from formats.registry import SUPPORTED_EXTENSIONS
+        from formats.registry import ENABLED_EXTENSIONS
 
         added = []
         for root_dir, _, filenames in os.walk(folder_path):
             for fn in filenames:
                 ext = os.path.splitext(fn)[1].lower()
-                if ext in SUPPORTED_EXTENSIONS:
+                if ext in ENABLED_EXTENSIONS:
                     added.append(os.path.join(root_dir, fn))
         if added:
             self.staged_list.add_files(added)
@@ -918,24 +931,43 @@ class DocumentsView(ctk.CTkFrame):
                         m, s = divmod(secs, 60)
                         elapsed = f" ({m:02d}:{s:02d})"
 
-                    stats = getattr(job, "result", None) or {}
+                    raw_result = getattr(job, "result", None)
+                    stats = raw_result if isinstance(raw_result, dict) else {}
                     reverted = stats.get("reverted", 0)
                     skipped = stats.get("skipped", 0)
                     translated = stats.get("translated", 0)
+                    warnings = stats.get("warnings", 0)
+                    truncated = stats.get("truncated", 0)
+                    flattened = stats.get("formatting_flattened", 0)
+                    skipped_parts = len(stats.get("skipped_parts") or [])
+                    has_attention = bool(reverted or warnings or truncated or flattened or skipped_parts)
 
                     suffix_parts = []
                     if reverted > 0:
                         suffix_parts.append(f"⚠ {reverted} reverted")
+                    if warnings > 0:
+                        suffix_parts.append(f"{warnings} warnings")
+                    if truncated > 0:
+                        suffix_parts.append(f"{truncated} cut-off")
+                    if flattened > 0:
+                        suffix_parts.append(f"{flattened} style flattened")
+                    if skipped_parts > 0:
+                        suffix_parts.append(f"{skipped_parts} skipped parts")
                     if skipped > 0:
                         suffix_parts.append(f"{skipped} skipped")
                     suffix = f" — {', '.join(suffix_parts)}" if suffix_parts else ""
 
                     if "translated" in stats:
-                        status_text = f"✅ Done{elapsed} — {translated} translated{suffix}"
+                        prefix = "⚠ Done with issues" if has_attention else "✅ Done"
+                        status_text = f"{prefix}{elapsed} — {translated} translated{suffix}"
                     else:
                         status_text = f"✅ Done{elapsed}"
 
-                    st_lbl.configure(text=status_text, text_color=THEME["success"], cursor="")
+                    st_lbl.configure(
+                        text=status_text,
+                        text_color=THEME["warning"] if has_attention else THEME["success"],
+                        cursor="",
+                    )
                 elif job.status == JobStatus.FAILED:
                     err_msg = (
                         job.error.title
@@ -972,6 +1004,18 @@ class DocumentsView(ctk.CTkFrame):
                 if os.path.exists(job.review_log_path) and os.path.getsize(job.review_log_path) > 0:
                     if job.review_log_path not in self._completed_review_logs:
                         self._completed_review_logs.append(job.review_log_path)
+            raw_result = getattr(job, "result", None)
+            report_path = raw_result.get("report_path") if isinstance(raw_result, dict) else None
+            if (
+                isinstance(report_path, (str, os.PathLike))
+                and report_path
+                and os.path.exists(report_path)
+                and os.path.getsize(report_path) > 0
+            ):
+                if not self._last_review_log:
+                    self._last_review_log = report_path
+                if report_path not in self._completed_review_logs:
+                    self._completed_review_logs.append(report_path)
 
         if job.status in (JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED):
             self._update_post_action_buttons()
@@ -1152,17 +1196,40 @@ class DocumentsView(ctk.CTkFrame):
         # 3. Total time line
         self.summary_time_lbl.configure(text=f"Total time: {summary.get('formatted_time', '0s')}")
 
-        # 4. Review logs line
+        # 4. Review report line
         rev_paths = summary.get("review_log_paths", [])
-        if not rev_paths:
+        rep_paths = summary.get("report_paths", [])
+        total_warn = summary.get("warnings_count", 0)
+        total_trunc = summary.get("truncated_count", 0)
+        total_flat = summary.get("formatting_flattened_count", 0)
+        total_skip_parts = summary.get("skipped_parts_count", 0)
+        extra_parts = []
+        if total_warn:
+            extra_parts.append(f"{total_warn} warning{'s' if total_warn != 1 else ''}")
+        if total_trunc:
+            extra_parts.append(f"{total_trunc} truncated")
+        if total_flat:
+            extra_parts.append(f"{total_flat} flattened")
+        if total_skip_parts:
+            extra_parts.append(f"{total_skip_parts} skipped part{'s' if total_skip_parts != 1 else ''}")
+
+        if rev_paths:
+            num = len(rev_paths)
+            rev_text = (
+                f"Review logs: {num} file{'s' if num != 1 else ''} {'have' if num != 1 else 'has'} items to review"
+            )
+            if extra_parts:
+                rev_text += f" ({', '.join(extra_parts)})"
+            self.summary_review_lbl.configure(text=rev_text, text_color=THEME["warning"])
+        elif rep_paths or extra_parts:
             self.summary_review_lbl.configure(
-                text="Review logs: None (clean translation)", text_color=THEME["text_secondary"]
+                text=f"Review report: {', '.join(extra_parts) if extra_parts else 'see report file'}",
+                text_color=THEME["warning"],
             )
         else:
-            num = len(rev_paths)
             self.summary_review_lbl.configure(
-                text=f"Review logs: {num} file{'s' if num != 1 else ''} {'have' if num != 1 else 'has'} items to review",
-                text_color=THEME["warning"],
+                text="Review report: No issues detected in translated parts (0 skipped parts)",
+                text_color=THEME["text_secondary"],
             )
 
         # Folder button state
